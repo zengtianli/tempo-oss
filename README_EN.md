@@ -6,6 +6,8 @@ Direct download: [latest GitHub release](https://github.com/zengtianli/tempo-oss
 
 Set one playback speed for videos and audio in Safari, adjust it with the keyboard, and remember a speed or disable the extension per site. [Global Speed](https://github.com/polywock/globalSpeed) inspired the features; Tempo provides its own Safari implementation.
 
+<p align="center"><img src="docs/media/demo-en.gif" width="800" alt="Tempo demo: change video playback speed from the Safari toolbar panel"></p>
+
 ## Install and enable
 
 Requires macOS 14 or later. Download `Tempo-<version>-universal.zip` (or the `.dmg` of the same name) from the [latest release](https://github.com/zengtianli/tempo-oss/releases/latest), optionally check it against `SHA256SUMS.txt`, and move the Developer ID signed, notarized and stapled app into Applications. Store / TestFlight builds install through Apple's clients. Keep only one installed copy of this bundle ID, preserving the previous app before switching channels.

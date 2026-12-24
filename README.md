@@ -6,6 +6,8 @@
 
 给 Safari 网页的视频和音频设定统一播放速度，随时用键盘调整，也能按网站记住速度或停用规则。功能灵感来自 [Global Speed](https://github.com/polywock/globalSpeed)，Safari 实现由 Tempo 自己提供。
 
+<p align="center"><img src="docs/media/demo-zh.gif" width="800" alt="Tempo 演示：在 Safari 工具栏面板里调整网页视频的播放速度"></p>
+
 ## 安装与启用
 
 需要 macOS 14 或更新版本。从 [最新发行版](https://github.com/zengtianli/tempo-oss/releases/latest) 下载 `Tempo-<版本>-universal.zip`（或同名 `.dmg`），可用 `SHA256SUMS.txt` 核对；解压后把已用 Developer ID 签名、公证并装订的 `Tempo.app` 放进「应用程序」。商店／TestFlight 由对应客户端安装；同一 bundle ID 在「应用程序」只保留一份，切换渠道前保留旧包。
