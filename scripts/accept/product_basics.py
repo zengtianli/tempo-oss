@@ -14,6 +14,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts/accept'))
+from extension_guard import Guard, sandboxed  # 副本里的扩展包名没改：不挡会被登记成第二份（方案第 1 条）
 INSTALLED_APP = Path('/Applications/Tempo.app')
 FEATURES = ('settings', 'shortcuts', 'icloud', 'updates')
 REQUIRED = {
@@ -33,7 +35,10 @@ def write(path, value):
 def evidence_path(path):
     """Chapter may put evidence in the main repo while executing in a worktree."""
     path = path.resolve()
-    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+    for base in (Path(os.environ.get('SOP_SOURCE_REPO') or ROOT).resolve(), ROOT):
+        if path.is_relative_to(base):
+            return str(path.relative_to(base))
+    return str(path)
 
 def default_receipt(app):
     """Use Chapter's selected channel, then the original direct-install receipt.
@@ -148,7 +153,7 @@ def main():
     run = out / ('product-basics-' + uuid.uuid4().hex)
     run.mkdir(parents=True)
     checks = {f + '.' + c: False for f in FEATURES for c in REQUIRED[f]}
-    cases, binding, error, deferred = [], {}, None, False
+    cases, binding, error, deferred, guard = [], {}, None, False, None
     identity = 'test.tianli.tempo.basics.' + uuid.uuid4().hex
     before = owner()
     write(run / 'owner-before.json', before)
@@ -163,6 +168,7 @@ def main():
         info.update(CFBundleIdentifier=identity, LSUIElement=True)
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
         subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True, capture_output=True, timeout=30)
+        guard = Guard(app).__enter__()
         binding['fixture_executable_sha256'] = sha(app / artifact['executable'])
         store = run / 'safari/LocalStorage.db'
         store.parent.mkdir()
@@ -176,7 +182,7 @@ def main():
         cli = app / artifact['executable']
 
         def call(label, words, predicate=lambda b: b.get('ok') is True, code=0, override=None):
-            done = subprocess.run([str(cli), *words, '--json'], env=override or env, capture_output=True, text=True, timeout=40)
+            done = subprocess.run(sandboxed([cli, *words, '--json']), env=override or env, capture_output=True, text=True, timeout=40)
             body = json.loads(done.stdout)
             passed = done.returncode == code and bool(predicate(body))
             cases.append({'case': label, 'argv': words, 'exit': done.returncode, 'response': body, 'passed': passed, 'stderr': done.stderr})
@@ -184,7 +190,7 @@ def main():
             return body
 
         # The self-test calls real NSButton targets and the shared settings window construction without ordering it in.
-        ui_done = subprocess.run([str(cli), '--ui-self-test'], env=env, capture_output=True, text=True, timeout=50)
+        ui_done = subprocess.run(sandboxed([cli, '--ui-self-test']), env=env, capture_output=True, text=True, timeout=50)
         (run / 'ui.log').write_text(ui_done.stdout + ui_done.stderr)
         ui = json.loads((run / 'ui/ui-self-test.json').read_text())['checks']
         checks.update({k: ui.get(k) is True for k in ('settings.interaction', 'settings.error_preserves_data',
@@ -270,6 +276,11 @@ def main():
         if args.ui_only:
             checks = {k: v for k, v in checks.items() if k.startswith(('settings.', 'shortcuts.'))}
             checks['settings.production_bytes_unchanged'] = before == after
+        if guard is not None:  # 跑过副本：多登记的扩展已注销，照样判失败
+            guard.__exit__(None, None, None)
+            checks['system.no_second_extension'] = not guard.problem
+            if guard.problem:
+                error = (error + '；' if error else '') + guard.problem
         scope = ('Current source candidate' if binding.get('candidate') else 'Installed product') + '; re-identified copy, real offscreen AppKit controls, Safari-shaped isolated SQLite, shared iCloud directory transport and release checker; Apple cross-device transport not tested; no installation, actual keyboard dispatch, account changes, or release publication.'
         raw = {'schema_version': 1, 'app_id': 'tempo', 'spec_digest': spec['digest'], 'checked_at': time.time(),
                'checks': checks, 'binding': binding, 'cases': cases, 'scope': scope, 'error': error,

@@ -12,7 +12,10 @@ struct AppConfigurationFile {
     let keys: [String]
     let validateValue: ((Any) throws -> Void)?
     let validateField: ((String, Any) throws -> Void)?
-    init(url: URL, keys: [String]) { self.url = url; self.keys = keys; self.validateValue = nil;self.validateField = nil }
+    /// The flock file another process takes to read, change and rewrite `url` (a command line, an engine). An import takes
+    /// it too, so neither side puts back a copy it read before the other one wrote.
+    var lock: URL? = nil
+    init(url: URL, keys: [String], lock: URL? = nil) { self.url = url; self.keys = keys; self.validateValue = nil;self.validateField = nil; self.lock = lock }
     init(url: URL, keys: [String], validateValue: @escaping (Any) throws -> Void) { self.url = url; self.keys = keys; self.validateValue = validateValue;self.validateField = nil }
     init(url: URL, keys: [String], validateField: @escaping (String, Any) throws -> Void) { self.url = url;self.keys = keys;self.validateValue = nil;self.validateField = validateField }
 }
@@ -20,7 +23,11 @@ struct AppConfigurationFile {
 /// Opt-in settings sync; permissions, credentials and business data need explicit product exclusion.
 /// File indices and allowlisted keys are the portable identity, not local file paths.
 /// Sandboxed Mac targets opt into the provisioned KVS transport with APP_LIFECYCLE_KVS.
-final class AppConfiguration: NSObject {
+/// Threading (unchanged since this was written for Swift 5): a sync pass runs on the serial `worker` queue, file and
+/// defaults writes are under `localLock`, and `status`, `onChange` and completions are delivered on the main queue.
+/// Swift 6 cannot see that discipline, so the class states it (`@unchecked Sendable`) instead of each hop:
+/// without it a Swift 6 build of this file fails with "sending 'self' risks causing data races" (2026-11-28).
+final class AppConfiguration: NSObject, @unchecked Sendable {
     var onChange: (() -> Void)?
     var hasSettings: Bool { !defaultsKeys.isEmpty || files.contains { !$0.keys.isEmpty } }
     var enabled: Bool { defaults.bool(forKey: enabledKey) }
@@ -31,15 +38,27 @@ final class AppConfiguration: NSObject {
     private let files: [AppConfigurationFile]
     private let defaults: UserDefaults
     /// appUpdateOptions lives where AppUpdatePreferences keeps it: in an isolated run (APP_LIFECYCLE_SUPPORT_DIR) that is the
-    /// run's derived domain, so `update options` and `config export/import` read and write the same place (mackit 2026-11-08).
+    /// run's own file, so `update options` and `config export/import` read and write the same place (mackit 2026-11-08), and
+    /// through AppUpdatePreferences.value/set, which see every write at once (a suite object named by that path does not).
     /// Store editions compile this file without AppLifecycle.swift (no updater, so no appUpdateOptions): plain defaults.
-    private func store(_ key: String) -> UserDefaults {
+    private func isolatedUpdateKey(_ key: String) -> Bool {
         #if APP_STORE
-        return defaults
+        return false
         #else
-        guard key == "appUpdateOptions", AppUpdatePreferences.isolatedDomain() != nil else { return defaults }
-        return AppUpdatePreferences.defaults(Bundle.main.bundleIdentifier ?? "")
+        return key == "appUpdateOptions" && AppUpdatePreferences.isolatedDomain() != nil
         #endif
+    }
+    private func read(_ key: String) -> Any? {
+        #if !APP_STORE
+        if isolatedUpdateKey(key) { return AppUpdatePreferences.value(key, Bundle.main.bundleIdentifier ?? "") }
+        #endif
+        return defaults.object(forKey: key)
+    }
+    private func write(_ value: Any?, _ key: String) {
+        #if !APP_STORE
+        if isolatedUpdateKey(key) { AppUpdatePreferences.set(value, key, Bundle.main.bundleIdentifier ?? ""); return }
+        #endif
+        if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
     }
     private let worker = DispatchQueue(label: "cyou.tianli.configuration", qos: .utility)
     private var observers: [NSObjectProtocol] = []
@@ -115,7 +134,9 @@ final class AppConfiguration: NSObject {
     func start() {
         guard !started else { return }
         started = true
-        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: nil) { [weak self] _ in
+        // Any instance, not only `defaults`: the notification carries the object that was written through, and a product's
+        // windows may write the same domain through another one (.standard). The fingerprint below drops unrelated changes.
+        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
             guard let self, self.enabled else { return }
             self.worker.async {
                 guard !self.applying, let snapshot = try? self.snapshot(), let fingerprint = try? Self.json(snapshot), fingerprint != self.lastFingerprint else { return }
@@ -141,6 +162,7 @@ final class AppConfiguration: NSObject {
     }
 
     func reconcile(completion: ((Error?) -> Void)? = nil) {
+        let completion = ConfigurationCompletion(call: completion)
         worker.async { [weak self] in
             guard let self else { return }
             do {
@@ -148,25 +170,33 @@ final class AppConfiguration: NSObject {
                 guard self.hasSettings else { self.publishStatus("此 App 没有需要同步的配置"); self.finish(completion, nil); return }
                 self.installLocalPresenters()
                 try self.withLock {
-                    let remote = try self.readCloud()
+                    let cloudCopy = try self.readCloud()
+                    let remote = cloudCopy?.known
                     let baseline = try self.readState()
+                    // Two devices wrote the file before seeing each other's, and iCloud kept the other one.
+                    let lost = self.lostWrite(baseline, remote: remote)
                     // The file's presence is the intent. Its values were applied to this device when the import was made.
                     let pendingImport = FileManager.default.fileExists(atPath: self.importedURL.path)
                     // Local settings are read last: one changed while the cloud copy was being read belongs to this pass.
                     let local = try self.snapshot()
                     var merged: [String: Any]
-                    if pendingImport {
-                        // A deliberate import also wins before this device's first cloud connection. What wins is this
-                        // device as it stands now, not a replay of the file: a setting changed since is not put back.
-                        merged = local
-                    } else if let baseline {
+                    if let baseline {
                         // A temporarily absent/not-yet-downloaded cloud file is not deletion of all settings.
-                        merged = Self.merge(local: local, cloud: remote ?? baseline.cloud, baseLocal: baseline.local, baseCloud: baseline.cloud)
+                        merged = Self.merge(local: local, cloud: lost?.recovered ?? remote ?? baseline.cloud, baseLocal: baseline.local, baseCloud: baseline.cloud)
                     } else if let remote {
                         merged = local
                         // On the first connection, cloud wins existing fields; local-only explicit fields survive.
                         for (key, value) in remote { merged[key] = value }
                     } else { merged = local }
+                    if pendingImport {
+                        // A deliberate import also wins before this device's first cloud connection. What wins is this
+                        // device as it stands now, not a replay of the file: a setting changed since is not put back.
+                        // A file the import said nothing about is reconciled as usual: this device may simply not have
+                        // it, and taking that for a removal would clear it on every other device.
+                        let silent = self.silentInPendingImport()
+                        merged = merged.filter { Self.mentions([$0.key], anyOf: silent) }
+                        merged.merge(local.filter { !Self.mentions([$0.key], anyOf: silent) }) { _, own in own }
+                    }
                     merged = self.allowed(merged)
                     if remote == nil && merged.isEmpty {
                         self.publishStatus("iCloud 已开启，等待已有配置；空白配置不会覆盖云端")
@@ -181,8 +211,15 @@ final class AppConfiguration: NSObject {
                         let stored = try self.snapshot()
                         for key in Set(local.keys).union(merged.keys) where !Self.equalValue(local[key], merged[key]) { synced[key] = stored[key] }
                     }
-                    if remote == nil || !Self.equal(remote!, merged) { try self.writeCloud(merged) }
-                    try self.writeState(local: synced, cloud: merged)
+                    if remote == nil || !Self.equal(remote!, merged) {
+                        // Keys another version of this app wrote go back as they were; they are not this version's to drop.
+                        try self.writeCloud(merged.merging(cloudCopy?.unknown ?? [:]) { own, _ in own })
+                    }
+                    // The file as this device last wrote it says nothing new about the others.
+                    var agreed = baseline?.agreed
+                    if let remote, agreed == nil || !Self.equal(remote, baseline?.cloud ?? [:]) { agreed = remote }
+                    try self.writeState(local: synced, cloud: merged, agreed: agreed)
+                    if let lost { self.settle(lost.version) }
                     if pendingImport { try FileManager.default.removeItem(at: self.importedURL) }
                     self.lastFingerprint = try Self.json(synced)
                     #if os(macOS) && !APP_LIFECYCLE_KVS
@@ -202,15 +239,19 @@ final class AppConfiguration: NSObject {
     }
 
     /// Import/export are available independently of the cloud toggle.
-    func exportData() throws -> Data { try envelope(snapshot()) }
+    func exportData() throws -> Data { let values = try snapshot(); return try envelope(values, empty: emptyFiles(in: values)) }
 
-    func importData(_ data: Data) throws {
-        let values = try decode(data)
+    /// Returns the keys this version does not recognize (another version's export); they are skipped, the rest applies.
+    @discardableResult
+    func importData(_ data: Data) throws -> [String] {
+        let decoded = try decode(data), values = decoded.known
+        // An import replaces every setting, so a file with nothing recognizable in it would only erase them.
+        if values.isEmpty && !decoded.unknown.isEmpty { throw Failure.message("配置含此 App 未允许同步的字段") }
         try withLock {
             // Keep the intent across a failed/offline sync and restart; never ignore malformed cloud data.
             let previous = try? Data(contentsOf: importedURL)
-            try envelope(values).write(to: importedURL, options: .atomic)
-            do { try apply(values, backup: true) }
+            try envelope(values, empty: decoded.empty).write(to: importedURL, options: .atomic)
+            do { try apply(values, backup: true, keeping: silentFiles(decoded)) }
             catch {
                 if let previous { try? previous.write(to: importedURL, options: .atomic) }
                 else { try? FileManager.default.removeItem(at: importedURL) }
@@ -218,13 +259,18 @@ final class AppConfiguration: NSObject {
             }
         }
         if enabled { reconcile() }
+        return decoded.unknown.keys.sorted()
     }
 
     private enum Failure: LocalizedError {
         case message(String)
         var errorDescription: String? { if case .message(let value) = self { return value }; return nil }
     }
-    private struct Baseline { var local: [String: Any]; var cloud: [String: Any] }
+    /// `agreed`: the cloud file as another device last left it, before what this device wrote since.
+    private struct Baseline { var local: [String: Any]; var cloud: [String: Any]; var agreed: [String: Any]? }
+    /// One settings file split by this version's allowlist. Unknown keys are normal: versions rename and drop keys.
+    /// `empty`: the files the exporting device has with none of their listed fields set.
+    private struct Decoded { var known: [String: Any]; var unknown: [String: Any]; var empty: [Int] }
 
     private func allowedKey(_ key: String) -> Bool {
         if key.hasPrefix("defaults.") { return defaultsKeys.contains(String(key.dropFirst("defaults.".count))) }
@@ -240,7 +286,7 @@ final class AppConfiguration: NSObject {
         _ = defaults.synchronize()
         var values: [String: Any] = [:]
         for key in defaultsKeys {
-            if let value = store(key).object(forKey: key) { values["defaults." + key] = try Self.pack(value) }
+            if let value = read(key) { values["defaults." + key] = try Self.pack(value) }
         }
         for (index, file) in files.enumerated() {
             guard FileManager.default.fileExists(atPath: file.url.path) else { continue }
@@ -254,18 +300,38 @@ final class AppConfiguration: NSObject {
         return values
     }
 
-    private func envelope(_ values: [String: Any]) throws -> Data {
-        try Self.json(["version": 1, "product": productID, "values": values])
+    /// A product may write its file only once a setting is saved, so an export without any of a file's fields has two
+    /// readings: the file is not there (nothing to say about it), or its last setting was removed. `emptyFiles` states the
+    /// second. It stands beside `values`, where versions that do not know it never look. The cloud copy goes without it:
+    /// a sync pass compares with the baseline and sees a removal by itself.
+    private func envelope(_ values: [String: Any], empty: [Int] = []) throws -> Data {
+        var object: [String: Any] = ["version": 1, "product": productID, "values": values]
+        if !empty.isEmpty { object["emptyFiles"] = empty }
+        return try Self.json(object)
+    }
+    private static func mentions<Keys: Sequence>(_ keys: Keys, anyOf indices: [Int]) -> Bool where Keys.Element == String {
+        keys.contains { key in indices.contains { key.hasPrefix("file.\($0).") } }
+    }
+    private func emptyFiles(in values: [String: Any]) -> [Int] {
+        files.indices.filter { FileManager.default.fileExists(atPath: files[$0].url.path) && !Self.mentions(values.keys, anyOf: [$0]) }
+    }
+    /// Files an import says nothing about: they stay as they are. Exports made before `emptyFiles` read the same way.
+    private func silentFiles(_ decoded: Decoded) -> [Int] {
+        files.indices.filter { !decoded.empty.contains($0) && !Self.mentions(decoded.known.keys, anyOf: [$0]) }
+    }
+    private func silentInPendingImport() -> [Int] {
+        guard let data = try? Data(contentsOf: importedURL), let decoded = try? decode(data) else { return [] }
+        return silentFiles(decoded)
     }
 
-    private func decode(_ data: Data) throws -> [String: Any] {
+    private func decode(_ data: Data) throws -> Decoded {
         guard data.count <= 4 * 1024 * 1024,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["version"] as? Int == 1, object["product"] as? String == productID,
-              let values = object["values"] as? [String: Any] else {
+              let everything = object["values"] as? [String: Any] else {
             throw Failure.message("配置文件格式、版本或所属 App 不匹配，原配置已保留")
         }
-        guard values.keys.allSatisfy(allowedKey) else { throw Failure.message("配置含此 App 未允许同步的字段") }
+        let values = allowed(everything)
         for key in defaultsKeys {
             if let value = values["defaults." + key] { try validateDefault?(key, Self.unpack(value)) }
         }
@@ -273,31 +339,37 @@ final class AppConfiguration: NSObject {
             let prefix = "file.\(index)."
             for (key, value) in values where key.hasPrefix(prefix) { try file.validateValue?(value);try file.validateField?(String(key.dropFirst(prefix.count)),value) }
         }
-        return values
+        return Decoded(known: values, unknown: everything.filter { !allowedKey($0.key) }, empty: object["emptyFiles"] as? [Int] ?? [])
     }
 
-    private func apply(_ values: [String: Any], backup: Bool) throws {
+    /// `keeping`: files left alone even though `values` has none of their fields. Only an import has any; in a sync pass a
+    /// missing field is a removal.
+    private func apply(_ values: [String: Any], backup: Bool, keeping: [Int] = []) throws {
+        try withFileLocks { try applyLocked(values, backup: backup, keeping: keeping) }
+    }
+    private func applyLocked(_ values: [String: Any], backup: Bool, keeping: [Int]) throws {
         let before = try snapshot()
         guard !Self.equal(before, values) else { return }
         // Validate and prepare every file before touching any preferences or file.
         var writes: [(URL, Data, Data?)] = []
-        for (index, file) in files.enumerated() {
+        for (index, file) in files.enumerated() where !keeping.contains(index) {
             let exists = FileManager.default.fileExists(atPath: file.url.path)
             var object = exists ? try Self.readObject(file.url) : [:]
             let prefix = "file.\(index)."
             let existingPaths = file.keys.flatMap { Self.paths($0, in: object) }
             let incomingPaths = values.keys.filter { $0.hasPrefix(prefix) && allowedKey($0) }.map { String($0.dropFirst(prefix.count)) }
-            for path in Set(existingPaths).union(incomingPaths) { Self.put(values[prefix + path], at: path, in: &object) }
-            let data = try Self.json(object)
-            let original = exists ? try Data(contentsOf: file.url) : nil
-            if original != data && (exists || !incomingPaths.isEmpty) { writes.append((file.url, data, original)) }
+            // Only a listed field that differs is a reason to write: the rest of the file belongs to the product.
+            let changed = Set(existingPaths).union(incomingPaths).filter { !Self.equalValue(values[prefix + $0], Self.get($0, from: object)) }
+            guard !changed.isEmpty else { continue }
+            for path in changed { Self.put(values[prefix + path], at: path, in: &object) }
+            writes.append((file.url, try Self.json(object), exists ? try Data(contentsOf: file.url) : nil))
         }
         var prefs: [String: Any] = [:]
         for key in defaultsKeys { if let value = values["defaults." + key] { prefs[key] = try Self.unpack(value) } }
         if backup {
             let destination = localDirectory.appendingPathComponent("Backups/" + UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try envelope(before).write(to: destination.appendingPathComponent("settings.json"), options: .atomic)
+            try envelope(before, empty: emptyFiles(in: before)).write(to: destination.appendingPathComponent("settings.json"), options: .atomic)
             for (index, item) in writes.enumerated() { if let data = item.2 { try data.write(to: destination.appendingPathComponent("file-\(index).json"), options: .atomic) } }
         }
         applying = true
@@ -316,8 +388,8 @@ final class AppConfiguration: NSObject {
             }
             throw error
         }
-        for key in defaultsKeys { if let value = prefs[key] { store(key).set(value, forKey: key) } else { store(key).removeObject(forKey: key) } }
-        _ = defaults.synchronize(); _ = store("appUpdateOptions").synchronize()
+        for key in defaultsKeys { write(prefs[key], key) }
+        _ = defaults.synchronize()
         DispatchQueue.main.async { [weak self] in self?.onChange?() }
     }
 
@@ -327,10 +399,20 @@ final class AppConfiguration: NSObject {
         guard state["product"] as? String == productID, let local = state["local"] as? [String: Any], let cloud = state["cloud"] as? [String: Any] else {
             throw Failure.message("本机同步记录损坏，已保留云端与本机配置")
         }
-        return Baseline(local: allowed(local), cloud: allowed(cloud))
+        return Baseline(local: allowed(local), cloud: allowed(cloud), agreed: (state["agreed"] as? [String: Any]).map(allowed))
     }
-    private func writeState(local: [String: Any], cloud: [String: Any]) throws {
-        try Self.json(["product": productID, "local": local, "cloud": cloud]).write(to: stateURL, options: .atomic)
+    private func writeState(local: [String: Any], cloud: [String: Any], agreed: [String: Any]?) throws {
+        var state: [String: Any] = ["product": productID, "local": local, "cloud": cloud]
+        if let agreed { state["agreed"] = agreed }
+        try Self.json(state).write(to: stateURL, options: .atomic)
+    }
+
+    /// A write that lost a conflict, put back onto the file that won: only what `mine` changed and `theirs` left as it was.
+    /// A setting changed on both sides stays as iCloud chose it.
+    static func recover(mine: [String: Any], onto theirs: [String: Any], agreed: [String: Any]) -> [String: Any] {
+        var result = theirs
+        for key in Set(mine.keys).union(agreed.keys) where !equalValue(mine[key], agreed[key]) && equalValue(theirs[key], agreed[key]) { result[key] = mine[key] }
+        return result
     }
 
     /// Different keys merge independently; a genuinely concurrent edit of the same key prefers local.
@@ -358,6 +440,22 @@ final class AppConfiguration: NSObject {
         return try body()
     }
 
+    /// Every file's own lock, held from the first read to the last write. Taken after sync.lock, always in path order.
+    private func withFileLocks<T>(_ body: () throws -> T) throws -> T {
+        #if os(macOS)
+        var held: [Int32] = []
+        defer { for descriptor in held.reversed() { _ = flock(descriptor, LOCK_UN); close(descriptor) } }
+        for path in Set(files.compactMap { $0.lock?.path }).sorted() {
+            try FileManager.default.createDirectory(at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let descriptor = open(path, O_CREAT | O_RDWR, mode_t(0o600))
+            guard descriptor >= 0 else { throw Failure.message("无法锁定配置文件，原配置已保留") }
+            held.append(descriptor)
+            guard flock(descriptor, LOCK_EX) == 0 else { throw Failure.message("无法锁定配置文件，原配置已保留") }
+        }
+        #endif
+        return try body()
+    }
+
     private var cloudURL: URL? {
         let env = ProcessInfo.processInfo.environment
         if isolated {
@@ -373,7 +471,7 @@ final class AppConfiguration: NSObject {
         #endif
     }
 
-    private func readCloud() throws -> [String: Any]? {
+    private func readCloud() throws -> Decoded? {
         #if os(macOS) && !APP_LIFECYCLE_KVS
         guard let url = cloudURL else { throw Failure.message("请在系统设置登录 Apple 账户并开启 iCloud Drive") }
         installPresenter(url)
@@ -391,6 +489,28 @@ final class AppConfiguration: NSObject {
         guard NSUbiquitousKeyValueStore.default.synchronize() else { throw Failure.message("iCloud 键值存储当前不可用，请检查账户与 App 的 iCloud 权限") }
         guard let data = NSUbiquitousKeyValueStore.default.data(forKey: "settings." + productID) else { return nil }
         return try decode(data)
+        #endif
+    }
+
+    /// The version iCloud set aside in a conflict, when it is what this device wrote last. Other devices recover their own.
+    private func lostWrite(_ baseline: Baseline?, remote: [String: Any]?) -> (version: NSFileVersion, recovered: [String: Any])? {
+        #if os(macOS) && !APP_LIFECYCLE_KVS
+        guard !isolated, let url = cloudURL, let baseline, let agreed = baseline.agreed, let remote, !Self.equal(remote, baseline.cloud) else { return nil }
+        for version in NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? [] {
+            guard let data = try? Data(contentsOf: version.url), let values = try? decode(data).known, Self.equal(values, baseline.cloud) else { continue }
+            return (version, Self.recover(mine: values, onto: remote, agreed: agreed))
+        }
+        #endif
+        return nil
+    }
+    /// Its changes are in the current file now. A version that cannot be removed is harmless: it no longer matches the baseline.
+    private func settle(_ version: NSFileVersion) {
+        #if os(macOS) && !APP_LIFECYCLE_KVS
+        guard let url = cloudURL else { return }
+        try? coordinated(url, writing: true) { _ in
+            version.isResolved = true
+            try version.remove()
+        }
         #endif
     }
 
@@ -464,7 +584,7 @@ final class AppConfiguration: NSObject {
             NotificationCenter.default.post(name: Notification.Name("AppConfigurationStatusChanged"), object: self)
         }
     }
-    private func finish(_ completion: ((Error?) -> Void)?, _ error: Error?) { DispatchQueue.main.async { completion?(error) } }
+    private func finish(_ completion: ConfigurationCompletion, _ error: Error?) { DispatchQueue.main.async { completion.call?(error) } }
 
     private static func json(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]) }
     private static func equal(_ a: [String: Any], _ b: [String: Any]) -> Bool { (try? json(a)) == (try? json(b)) }
@@ -543,6 +663,12 @@ final class AppConfiguration: NSObject {
         put(value, parts: parts.dropFirst(), in: &child)
         if child.isEmpty { object.removeValue(forKey: first) } else { object[first] = child }
     }
+}
+
+/// A reconcile caller's completion on its way to the worker queue and back to the main queue, where it is called once
+/// and never concurrently. The caller's closure need not be Sendable (the signature is unchanged), so it travels in this box.
+private struct ConfigurationCompletion: @unchecked Sendable {
+    let call: ((Error?) -> Void)?
 }
 
 #if os(macOS)

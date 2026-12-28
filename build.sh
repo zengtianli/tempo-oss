@@ -16,6 +16,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd -P)"
+LANE_SOURCE="$HOME/Dev/tools/dev/lib/tools/macapp/swift-shared/LaneSignal.swift"
+if [ -f "$LANE_SOURCE" ]; then cmp "$LANE_SOURCE" App/LaneSignal.swift; fi
 
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
@@ -84,6 +86,9 @@ fi
 ditto "$PRODUCTS/Tempo.app" build/Tempo.app
 mkdir -p build/Tempo.app/Contents/PlugIns
 ditto "$PRODUCTS/TempoExtension.appex" build/Tempo.app/Contents/PlugIns/TempoExtension.appex
+# MacKit's shortcut catalog links keys.d/tempo.json to the installed copy of this file (scripts/install.sh), never the
+# checkout; it goes in before the app is sealed again below.
+cp keys.json build/Tempo.app/Contents/Resources/keys.json
 SIGNATURE="$(codesign -dvv "$PRODUCTS/Tempo.app" 2>&1)"
 IDENTITY="${CODE_SIGN_IDENTITY:-$(sed -n 's/^Authority=//p' <<<"$SIGNATURE" | sed -n 1p)}"
 [ -n "$IDENTITY" ] || { echo "could not read the signing identity from $PRODUCTS/Tempo.app" >&2; exit 1; }

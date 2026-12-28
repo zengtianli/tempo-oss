@@ -63,6 +63,8 @@ tempo import tempo.json
 tempo --help
 ```
 
+如需更新直接分发版设置窗的帮助文字，在 `tempo export` 导出的完整配置中加入 `"ui": {"zh-Hans": {"copy": {"playback.keys": "请在 Safari 工具栏的倍速面板中修改快捷键。"}}}`，再导入并在设置窗按 ⌘R。可选语言为 `en` 和 `zh-Hans`，`playback.speed` 和 `playback.keys` 分别对应速度说明和媒体快捷键说明。配置留在本机，每种语言最多 2 KiB，缺少或损坏时显示随包翻译。
+
 Safari 首次写入设置才建立扩展存储；先在面板里改一项或导入配置。CLI 读不到存储时会退出并说明；若终端被 macOS 拒绝访问 Safari 数据，需要你在系统设置中自行授权。不要把真实配置文件提交到公开仓库。
 
 可选命令通道默认关闭。用 `tempo set remote on` 或面板里的「允许 tempo 命令控制当前页的视频」打开，再切回或刷新一个带媒体的页面：
@@ -111,8 +113,9 @@ bash scripts/install.sh
 
 不收集使用数据。网页扩展自身不联网；直接分发版检查更新匿名读取 HTTPS 发行记录（不带账号或设备信息），可选 iCloud 配置同步由系统 Apple ID 与 iCloud Drive 完成。网站权限用于找到媒体并调整播放；`storage` 存本机设置，`nativeMessaging` 只用于本机容器扩展通信。可选通道会读当前标签页主机名与媒体状态，请求和回答留在扩展沙盒里，读完删除；能访问该目录的本机程序也能发同类请求。
 
-- 「设置…」提供可选 iCloud 同步（默认关闭），同步速度、网站规则、媒体按键与本 App 刷新键；命令通道开关、Safari 网站授权不迁移。同步在容器 App 打开期间通过文件事件跟随，或用 `tempo config sync on --yes` 显式同步；无常驻同步后台。换机也可导出 / 导入。
+- 「设置…」提供可选 iCloud 同步（默认关闭），同步速度、网站规则、媒体按键与本 App 刷新键；命令通道开关、Safari 网站授权不迁移。同步在容器 App 打开期间通过文件事件跟随，或用 `tempo config sync on --yes` 显式同步；无常驻同步后台。云端或导入的配置暂时写不进 Safari（存储还没建、正忙或格式变了）时先记下，下次打开、刷新或存储变化时重试，不会当成本机改动传回 iCloud。换机也可导出 / 导入。
 - CLI：`tempo config status --json`、`tempo config export -o 文件`、`tempo config import 文件 --yes`、`tempo config sync on|off --yes`、`tempo update check --json`、`tempo update options --json`。原生窗口 ⌘R 刷新，可关闭/改键，保留系统编辑组合。
+- 可将配置文件、文件夹、ZIP、RAR 或 7z 拖入主窗口，或点「导入配置…」。完整备份单独恢复；面板 JSON、CSV 和 TXT 可混放，文本每行写网站与速度（如 `example.org,1.5`）。窗口列出识别和跳过的文件或行，确认后备份并应用。命令行用 `tempo config import 路径 --dry-run --json` 预览，用 `--yes` 导入。
 - 没有固定到单个标签页的速度、音效或画面滤镜；只提供 macOS Safari 版。
 - 扩展找不到：检查安装包是否已公证、App 是否在「应用程序」。
 - 按键无反应：检查启用状态与网站权限，刷新页面，确认光标没在输入框。

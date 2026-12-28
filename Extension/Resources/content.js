@@ -89,7 +89,12 @@
     if (ready && Date.now() >= quietUntil && (isTop || localHas || tabHas)) resync();
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) reread(); });
-  window.addEventListener('focus', reread);
+  // When the window comes back only the frame that has the focus is told, so it passes that on to the rest
+  // of the tab: the player may be in one frame and the badge belongs to the top one.
+  window.addEventListener('focus', () => {
+    reread();
+    if (ready && Date.now() >= quietUntil && (localHas || tabHas) && (!isTop || window.length)) send({ t: 'reread' });
+  });
 
   function wakeEngine() {
     toEngine({ t: 'ping' });
@@ -142,7 +147,14 @@
   });
 
   window.addEventListener('pagehide', () => { if (localHas) send({ t: 'media', has: false }); unlink(); });
-  window.addEventListener('pageshow', relink);
+  window.addEventListener('pageshow', (e) => {
+    relink();
+    if (!e.persisted) return;
+    // Back from the page cache: the page in between set its own badge, and pagehide took this frame off the list.
+    lastBadge = null;
+    if (localHas) send({ t: 'media', has: true });
+    if (ready) resync();
+  });
 
   // ---- hotkeys -----------------------------------------------------------------------------------------
 

@@ -8,9 +8,12 @@ final class TempoBasics: NSObject {
     static let portable = ["enabled", "speed", "last", "step", "seek", "indicator", "rules", "off", "keys"]
     let defaults: UserDefaults
     let file: URL
+    /// What Safari held when it was last read, and which store that was (see `capture`).
+    let seenFile: URL
     let configuration: AppConfiguration
     let speed = NSTextField(string: "1")
     let message = AppLifecycleUI.detailLabel()
+    let mediaHint = AppLifecycleUI.detailLabel()
     let indicator = NSSwitch()
     let refreshToggle = NSSwitch()
     let refreshKey = NSTextField(string: "r")
@@ -19,7 +22,9 @@ final class TempoBasics: NSObject {
     let saveKey = NSButton(title: String(localized: "Save Shortcut"), target: nil, action: nil)
     var refreshCount = 0
     var applyError: Error?
-    private var storeWatch: DispatchSourceFileSystemObject?
+    private var storeWatches: [String: DispatchSourceFileSystemObject] = [:]
+    private var storeChangeQueued = false
+    private var installed = false
     lazy var shortcuts = AppShortcuts(defaults: defaults) { [weak self] in self?.refresh() }
     var source: AppUpdateSource {
         let env = ProcessInfo.processInfo.environment
@@ -37,6 +42,7 @@ final class TempoBasics: NSObject {
         let root = env["APP_LIFECYCLE_SUPPORT_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Tempo")
         file = root.appendingPathComponent("portable-settings.json")
+        seenFile = root.appendingPathComponent("safari-settings.json")
         configuration = AppConfiguration(productID: "cyou.tianli.tempo", defaultsKeys: AppShortcuts.portableKeys,
             files: [AppConfigurationFile(url: file, keys: Self.portable, validateField: Self.validate)], defaults: defaults,
             validateDefault: { key, value in
@@ -47,11 +53,17 @@ final class TempoBasics: NSObject {
                 }
             })
         super.init()
-        configuration.onChange = { [weak self] in
-            guard let self else { return }
-            do { try self.apply(); self.refresh() } catch { self.applyError = error; self.message.stringValue = String(localized: "Could not apply settings to Safari. \(Self.guiError(error))") }
-        }
+        speed.setAccessibilityLabel(String(localized: "Playback speed"))
+        indicator.setAccessibilityLabel(String(localized: "On-page speed indicator"))
+        refreshToggle.setAccessibilityLabel(String(localized: "Refresh status in Tempo"))
+        refreshKey.setAccessibilityLabel(String(localized: "⌘ + a letter or number"))
+        configuration.onChange = { [weak self] in self?.refresh() }
         save.target = self; save.action = #selector(saveSpeed)
+        // Return in the speed field saves, like the button next to it. The save button is not made the default
+        // button: the settings window has a Return button of its own (「升级到新版…」 while an update is waiting),
+        // and AppKit hands Return to a field's action before any default button (by its rule; not pressed on screen).
+        // Return only: leaving the field without pressing it changes nothing.
+        speed.target = self; speed.action = #selector(saveSpeed); speed.cell?.sendsActionOnEndEditing = false
         indicator.target = self; indicator.action = #selector(saveIndicator)
         refreshToggle.target = self; refreshToggle.action = #selector(toggleRefresh)
         saveKey.target = self; saveKey.action = #selector(changeKey)
@@ -76,55 +88,155 @@ final class TempoBasics: NSObject {
         let result = try CLI.execute(["show", "--json"])
         return (try JSONSerialization.jsonObject(with: Data(result.out.utf8)) as! [String: Any])["settings"] as! [String: Any]
     }
-    func capture() throws {
-        let value = try settings().filter { Self.portable.contains($0.key) }
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        if (try? Data(contentsOf: file)) != data { try data.write(to: file, options: .atomic) }
+    /// Safari → the portable file; Safari is only read. Three-way per key against what Safari held last time: a key changed
+    /// in Safari since then is taken over; a portable value that never got into Safari (iCloud or an import set it while the
+    /// store was missing, busy or unsupported) stays and waits for `push`, so a failed write is not mistaken for an edit
+    /// made here and sent back to iCloud. In a store not seen before (first created, or lost and created again), a key it
+    /// has no row for is only the default, not somebody's choice. Returns whether the portable file changed.
+    @discardableResult func capture() throws -> Bool {
+        let safari = try settings().filter { Self.portable.contains($0.key) }
+        let path = try Store.locate(profile: "Default")
+        let store = (try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber)?.stringValue ?? ""
+        let seen = Self.object(seenFile), last = seen?["values"] as? [String: Any]
+        let known = seen?["store"] as? String == store
+        let stored: Set<String> = try known ? [] : storedKeys(path)
+        let current = Self.object(file)   // read last: a sync pass may write it meanwhile
+        var value = safari
+        if let current {
+            for key in Self.portable {
+                let missing = !known && !stored.contains(key)
+                if !missing && !Self.same(safari[key], last?[key]) { continue }
+                let waiting = last != nil && !Self.same(current[key], last?[key])
+                if waiting || (missing && configuration.enabled) { value[key] = current[key] }
+            }
+        }
+        let changed = current.map { !NSDictionary(dictionary: $0).isEqual(to: value) } ?? true
+        if changed {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]).write(to: file, options: .atomic)
+        }
+        try remember(safari, store: store)
+        return changed
     }
-    func apply() throws {
-        guard FileManager.default.fileExists(atPath: file.path) else { return }
-        var value = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
-        for (key, item) in value { try Self.validate(key, item) }
-        let local = try settings()
-        if NSDictionary(dictionary: value).isEqual(to: local.filter { Self.portable.contains($0.key) }) { return }
-        // The local command channel is a per-device capability and never travels through iCloud.
-        value["remote"] = local["remote"]
+    /// The portable file → Safari, only the keys `capture` left waiting. Returns whether anything was written.
+    private func push() throws -> Bool {
+        guard let current = Self.object(file), let seen = Self.object(seenFile),
+              let store = seen["store"] as? String, var last = seen["values"] as? [String: Any] else { return false }
+        let waiting = Self.portable.filter { !Self.same(current[$0], last[$0]) }
+        guard !waiting.isEmpty else { return false }
+        for key in waiting { if let item = current[key] { try Self.validate(key, item) } }
+        // The local command channel is a per-device capability and never travels through iCloud: Safari's own value goes back.
+        var value = try settings().filter { Self.portable.contains($0.key) || $0.key == "remote" }
+        for key in waiting { value[key] = current[key]; last[key] = current[key] }
         let incoming = file.deletingLastPathComponent().appendingPathComponent("apply-settings.json")
         try JSONSerialization.data(withJSONObject: value).write(to: incoming, options: .atomic)
         defer { try? FileManager.default.removeItem(at: incoming) }
         _ = try CLI.execute(["import", incoming.path, "--json"])
+        try remember(last, store: store)
+        return true
+    }
+    /// Both directions. A failure stays in `applyError` and the values keep waiting: the next refresh, launch, store change
+    /// or command tries again. Returns whether the portable file took something over from Safari.
+    @discardableResult func exchange() -> Bool {
+        var changed = false
+        do {
+            changed = try capture()
+            if try push() { changed = try capture() || changed }   // the stored form of what was written
+            applyError = nil
+        } catch { applyError = error }
+        return changed
+    }
+    func apply() throws {
+        exchange()
+        if let applyError { throw applyError }
+    }
+    private func remember(_ values: [String: Any], store: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["store": store, "values": values] as [String: Any], options: [.sortedKeys])
+        if (try? Data(contentsOf: seenFile)) != data { try data.write(to: seenFile, options: .atomic) }
+    }
+    private func storedKeys(_ path: String) throws -> Set<String> {
+        let store = try Store(path: path, writable: false)
+        defer { store.close() }
+        return Set(try store.rows().keys)
+    }
+    private static func object(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+    private static func same(_ a: Any?, _ b: Any?) -> Bool {
+        guard let a else { return b == nil }
+        guard let b else { return false }
+        return (a as AnyObject).isEqual(b)
     }
     func command(_ args: [String]) -> Int32 {
         do { try capture() } catch { // Update checks still work before Safari has created its store.
-            if args.first == "config" { print("{\"ok\":false,\"error\":\"Safari settings unavailable\"}"); return 4 }
+            // So does the 界面语言 row: it is the app's own preference (AppleLanguages), not a Safari setting.
+            if args.first == "config", args.dropFirst().first != "language" { print("{\"ok\":false,\"error\":\"Safari settings unavailable\"}"); return 4 }
         }
         var product = AppLifecycleCLI.Product(command: "tempo", name: "Tempo · 倍速", configuration: configuration, updateSource: source)
-        product.changed = { [weak self] in
-            do { try self?.apply() } catch { self?.applyError = error }
+        // `update options` announces its change the same way, but has nothing to do with Safari: no exchange, no failure from it.
+        if args.first == "config" { product.changed = { [weak self] in _ = self?.exchange() } }
+        // `changed` runs before the shared layer prints its success: a write Safari did not take is reported as the failure it is.
+        let out = product.out, err = product.err, json = args.contains("--json")
+        var refused = false
+        let leaving = Array(args.prefix(3)) == ["config", "sync", "off"]   // done once the switch is off, whatever still waits for Safari
+        product.out = { [weak self] line in
+            guard !leaving, let error = self?.applyError else { out(line); return }
+            refused = true
+            let reason = (error as? CLIFailure)?.message ?? error.localizedDescription
+            let message = "Tempo 已记下这份配置，但没有写进 Safari，Safari 里的设置没变：\(reason)。下次打开或刷新 Tempo、或再运行 config 写命令时会重试"
+            guard json else { err(message); return }
+            guard var body = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], body["ok"] as? Bool == true else { out(line); return }
+            body["ok"] = false; body["error"] = ["code": "apply_failed", "message": message]
+            if body["imported"] != nil { body["imported"] = false }
+            let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes])) ?? Data("{\"ok\":false}".utf8)
+            out(String(decoding: data, as: UTF8.self))
         }
-        let code = AppLifecycleCLI.run(args, product: product)
+        let code = importCommand(args, product: product) ?? AppLifecycleCLI.run(args, product: product)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        return applyError == nil ? code : 1
+        return refused || (applyError != nil && !leaving) ? 1 : code
     }
     func install() {
-        try? capture()
+        exchange()
         AppLifecycleUI.shared.productGroups = { [weak self] in self?.groups() ?? [] }
         AppLifecycleUI.shared.willShow = { [weak self] in self?.refresh() }
         AppUpdateFeed.seedDailyCheck(bundleID: Self.bundleID)  // first open: check daily while the window app runs; a changed choice stays
         AppLifecycleUI.install(name: String(localized: "Tempo"), configuration: configuration, updateSource: source)
         AppLifecycleCLI.follow(configuration)
         shortcuts.installMenu()
-        // Event driven and limited to the window app's lifetime: no daemon, timer or Safari launch.
-        if let path = try? Store.locate(profile: "Default") {
-            let fd = open(URL(fileURLWithPath: path).deletingLastPathComponent().path, O_EVTONLY)
-            if fd >= 0 {
-                let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: .main)
-                watch.setEventHandler { [weak self] in
-                    guard let self else { return }; do { try self.capture(); self.configuration.reconcile() } catch { self.message.stringValue = Self.guiError(error) }
-                }
-                watch.setCancelHandler { close(fd) }; watch.resume(); storeWatch = watch
+        installed = true
+        watchStore()
+    }
+    /// Event driven and limited to the window app's lifetime: no daemon, repeating timer or Safari launch.
+    /// Safari keeps the store in WAL mode, so a write only touches the contents of LocalStorage.db-wal (or, at a checkpoint,
+    /// LocalStorage.db) and never the folder; the folder tells when one of them is created again. Called again from
+    /// `refresh`, for a store that did not exist yet at launch.
+    private func watchStore() {
+        guard installed, let path = try? Store.locate(profile: "Default") else { return }
+        for target in [URL(fileURLWithPath: path).deletingLastPathComponent().path, path, path + "-wal"] where storeWatches[target] == nil {
+            let fd = open(target, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
+            watch.setEventHandler { [weak self, weak watch] in
+                guard let self, let watch else { return }
+                if watch.data.contains(.delete) || watch.data.contains(.rename) { watch.cancel(); self.storeWatches[target] = nil }
+                self.watchStore()
+                self.storeChanged()
             }
+            watch.setCancelHandler { close(fd) }; watch.resume(); storeWatches[target] = watch
+        }
+    }
+    /// A held key writes many times a second: one pass a moment after the first of them.
+    private func storeChanged() {
+        guard !storeChangeQueued else { return }
+        storeChangeQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            self.storeChangeQueued = false
+            let failed = self.applyError != nil
+            self.exchange()
+            if failed || self.applyError != nil { self.showStatus() }
+            self.configuration.reconcile()
         }
     }
     func groups() -> [NSView] {
@@ -135,32 +247,49 @@ final class TempoBasics: NSObject {
         return [AppLifecycleUI.group(String(localized: "Safari Playback"), rows: [
             AppLifecycleUI.row(String(localized: "Playback speed"), detail: message, accessory: edit),
             AppLifecycleUI.row(String(localized: "On-page speed indicator"), accessory: indicator),
-            AppLifecycleUI.row(String(localized: "Media shortcuts"), detail: AppLifecycleUI.detailLabel(String(localized: "In Safari’s Tempo toolbar panel, open Shortcuts & Settings. The tempo keys and bind commands use the same settings.")))]),
+            AppLifecycleUI.row(String(localized: "Media shortcuts"), detail: mediaHint)]),
             AppLifecycleUI.group(String(localized: "App Shortcuts"), rows: [
                 AppLifecycleUI.row(String(localized: "Refresh status in Tempo"), detail: refreshDescription, accessory: refreshToggle),
                 AppLifecycleUI.row(String(localized: "⌘ + a letter or number"), accessory: key)])]
     }
     func refresh() {
         refreshCount += 1
-        try? capture()
+        watchStore()
+        if exchange() { configuration.reconcile() }   // Safari's own changes go on to iCloud
+        Remote.ui = nil
         do {
             let s = try settings(); speed.stringValue = String(describing: s["speed"]!); indicator.state = (s["indicator"] as? Bool) == true ? .on : .off
-            message.stringValue = String(localized: "Shared with Safari’s Tempo panel. Speed range: 0.1–16×.")
+            // Raw Safari configs already carry forward-compatible keys. Only consume a small,
+            // localized data object; absent, oversized or malformed copy uses the shipped strings.
+            if let locales = s["ui"] as? [String: Any],
+               let local = locales[LifecycleText.language.rawValue] as? [String: Any],
+               let data = try? JSONSerialization.data(withJSONObject: local), data.count <= 2048 {
+                Remote.ui = try? JSONDecoder().decode(FeedUI.self, from: data)
+            }
+            showStatus()
         } catch { message.stringValue = String(localized: "Safari settings are not ready. \(Self.guiError(error))") }
+        mediaHint.stringValue = T("playback.keys", String(localized: "In Safari’s Tempo toolbar panel, open Shortcuts & Settings. The tempo keys and bind commands use the same settings."))
         refreshToggle.state = shortcuts.enabled ? .on : .off; refreshKey.stringValue = shortcuts.binding.key
         refreshDescription.stringValue = shortcuts.displayText
+        // ⌘R (Actions › Refresh) lands here; the main window's Safari status line follows the same key.
+        NotificationCenter.default.post(name: .tempoRefresh, object: self)
+    }
+    /// The line under the speed field when the last action left nothing else to say.
+    private func showStatus() {
+        if let applyError { message.stringValue = String(localized: "Could not apply settings to Safari. \(Self.guiError(applyError))") }
+        else { message.stringValue = T("playback.speed", String(localized: "Shared with Safari’s Tempo panel. Speed range: 0.1–16×.")) }
     }
     @objc func saveSpeed() {
         do { _ = try CLI.execute(["speed", speed.stringValue, "--json"]); try capture(); configuration.reconcile(); refresh() }
         catch { message.stringValue = String(localized: "Not saved. Your previous settings are unchanged. \(Self.guiError(error))") }
     }
     @objc func saveIndicator() {
-        do { _ = try CLI.execute(["set", "indicator", indicator.state == .on ? "on" : "off", "--json"]); try capture(); configuration.reconcile() }
-        catch { message.stringValue = String(localized: "Not saved. Your previous settings are unchanged. \(Self.guiError(error))") }
+        do { _ = try CLI.execute(["set", "indicator", indicator.state == .on ? "on" : "off", "--json"]); exchange(); configuration.reconcile(); showStatus() }
+        catch { indicator.state = indicator.state == .on ? .off : .on; message.stringValue = String(localized: "Not saved. Your previous settings are unchanged. \(Self.guiError(error))") }
     }
     @objc func toggleRefresh() { shortcuts.setEnabled(refreshToggle.state == .on); refreshDescription.stringValue = shortcuts.displayText }
     @objc func changeKey() {
-        do { try shortcuts.setBinding(.init(key: refreshKey.stringValue.lowercased(), modifiers: .command)); refreshDescription.stringValue = shortcuts.displayText }
+        do { try shortcuts.setBinding(.init(key: refreshKey.stringValue.lowercased(), modifiers: .command)); refreshDescription.stringValue = shortcuts.displayText; showStatus() }
         catch { message.stringValue = String(localized: "Shortcut not saved. Choose an unused ⌘ shortcut with one letter or number. Your previous shortcut is unchanged.") }
     }
     /// UI recovery guidance stays separate from the CLI's stable error codes and output strings.
@@ -219,6 +348,18 @@ final class TempoBasics: NSObject {
         let before = try? b.settings() as NSDictionary
         b.speed.stringValue = "bad"; b.save.performClick(nil)
         checks["settings.error_preserves_data"] = (try? b.settings() as NSDictionary) == before
+        // A store that cannot be written: the switch goes back to what is stored, and the next save clears the failure line.
+        b.refresh()
+        if let path = try? Store.locate(profile: "Default") {
+            let calm = b.message.stringValue, shown = b.indicator.state, other: NSControl.StateValue = shown == .on ? .off : .on
+            chmod(path, 0o444)
+            b.indicator.state = other; b.saveIndicator()
+            checks["settings.failed_switch_goes_back"] = b.indicator.state == shown && b.message.stringValue != calm
+            chmod(path, 0o644)
+            b.indicator.state = other; b.saveIndicator()
+            checks["settings.save_clears_failure"] = b.indicator.state == other && b.message.stringValue == calm
+            b.indicator.state = shown; b.saveIndicator()
+        }
         _ = try? CLI.execute(["speed", "2", "--json"])
         let count = b.refreshCount; b.shortcuts.performAction()
         checks["shortcuts.action_path"] = b.refreshCount == count + 1 && b.speed.stringValue == "2"
@@ -248,6 +389,9 @@ final class TempoBasics: NSObject {
             if case .manifest(let url) = Self.productionSource {
                 checks["update.source_public_release"] = url == Self.publicManifest
             } else { checks["update.source_public_release"] = false }
+            // Keys, sent as key events: Return in the speed field, ⌘R through the menu (owner-standard rule 6).
+            checks.merge(TempoGestureSelfTest.run(b)) { $1 }
+            checks["import.file_drop_and_cancel"] = try b.testImportDrop(in: root)
             // Closing the actual offscreen settings windows exercises the normal close path.
             NSApp.windows.forEach { $0.performClose(nil) }
             checks["ui.close_action"] = NSApp.windows.allSatisfy { !$0.isVisible }

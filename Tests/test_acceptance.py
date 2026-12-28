@@ -11,6 +11,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+ICON = 'Contents/Resources/AppIcon.icns'
 
 
 @pytest.fixture
@@ -25,6 +26,10 @@ def product(tmp_path, monkeypatch):
     binary.write_bytes(b'original installed executable')
     info = {'CFBundleIdentifier': 'cyou.tianli.tempo', 'CFBundleShortVersionString': '0.1.4', 'CFBundleVersion': '6'}
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    # verify_product binds the icon too (product_basics.py, 4261cc9); same receipt shape as perf/build-receipt.json.
+    icon = app / ICON
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes(b'original installed icon')
     resource = repo / 'Extension/Resources/shared.js'
     resource.parent.mkdir(parents=True)
     resource.write_text('original production rules')
@@ -33,7 +38,8 @@ def product(tmp_path, monkeypatch):
     shutil.copyfile(resource, embedded)
     receipt = tmp_path / 'receipt.json'
     receipt.write_text(json.dumps({'artifact': {'bundle_id': 'cyou.tianli.tempo', 'version': '0.1.4', 'build': '6',
-                                              'executable': 'Contents/MacOS/Tempo', 'sha256': module.sha(binary)},
+                                              'executable': 'Contents/MacOS/Tempo', 'sha256': module.sha(binary),
+                                              'icon': {'path': ICON, 'sha256': module.sha(icon)}},
                                    'source': {'sha256': 'original-source'}}))
     monkeypatch.setattr(module, 'ROOT', repo)
     monkeypatch.setattr(module, 'INSTALLED_APP', app)
@@ -59,8 +65,16 @@ def test_current_binding_still_checks_signature_and_packaged_bytes(product):
         module.verify_product(app, receipt)
 
 
-@pytest.mark.parametrize('change', ['version', 'binary', 'signature'])
-def test_current_binding_cannot_hide_changed_installed_artifact(product, monkeypatch, change):
+@pytest.mark.parametrize('change,reason', [
+    ('version', 'Installed artifact/receipt mismatch'),
+    ('binary', 'Executable differs from build receipt'),
+    ('icon', 'Icon differs from build receipt'),
+    ('receipt-without-icon', 'Icon differs from build receipt'),
+    ('signature', 'invalid signature'),
+])
+def test_current_binding_cannot_hide_changed_installed_artifact(product, monkeypatch, change, reason):
+    # Each change must be refused for its own reason: while the fixture had no icon, every case here
+    # (and every test below) stopped at the icon gate and the later gates were never reached.
     module, app, receipt, _ = product
     if change == 'version':
         info = app / 'Contents/Info.plist'
@@ -69,12 +83,19 @@ def test_current_binding_cannot_hide_changed_installed_artifact(product, monkeyp
         info.write_bytes(plistlib.dumps(data))
     elif change == 'binary':
         (app / 'Contents/MacOS/Tempo').write_bytes(b'another distribution')
+    elif change == 'icon':
+        (app / ICON).write_bytes(b'another icon')
+    elif change == 'receipt-without-icon':
+        data = json.loads(receipt.read_text())
+        del data['artifact']['icon']
+        receipt.write_text(json.dumps(data))
     else:
         def reject(*args, **kwargs):
             raise subprocess.CalledProcessError(1, args[0], stderr=b'invalid signature')
         monkeypatch.setattr(module.subprocess, 'run', reject)
-    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+    with pytest.raises((ValueError, subprocess.CalledProcessError)) as caught:
         module.verify_product(app, receipt)
+    assert reason in str(caught.value) + str(getattr(caught.value, 'stderr', ''))
 
 
 @pytest.mark.parametrize('current,digest', [('0', 'a' * 64), ('1', None), (None, 'a' * 64), ('1', 'invalid')])
@@ -110,16 +131,42 @@ def test_standalone_does_not_override_original_production_mismatch(product, monk
         module.verify_product(app, receipt)
 
 
-@pytest.mark.parametrize('changed', [False, True])
-def test_ui_only_exit_includes_final_owner_preservation_check(product, monkeypatch, tmp_path, changed):
+INSTALLED_LINE = ('     cyou.tianli.tempo.extension(0.1.5)\t085C19F4-A535-4CB3-B94D-E3698E0DE295\t2026-11-28 12:04:45 +0000\t'
+                  '/Applications/Tempo.app/Contents/PlugIns/TempoExtension.appex\n')
+
+
+def test_guard_tracks_only_selected_bundle(product, monkeypatch, tmp_path):
+    from extension_guard import registered_copies
+    app = tmp_path / 'candidate/Tempo.app'
+    monkeypatch.setenv('SOP_INSTALLED_APP', str(app))
+    registrations = INSTALLED_LINE + INSTALLED_LINE.replace('/Applications/Tempo.app', str(app))
+    monkeypatch.setattr(subprocess, 'run', lambda argv, **kw: subprocess.CompletedProcess(argv, 0, registrations, ''))
+    assert registered_copies() == {str(app / 'Contents/PlugIns/TempoExtension.appex')}
+
+
+@pytest.mark.parametrize('changed,second_copy', [(False, False), (True, False), (False, True)])
+def test_ui_only_exit_includes_final_owner_preservation_check(product, monkeypatch, tmp_path, changed, second_copy):
     module, app, receipt, _ = product
     monkeypatch.setenv('SOP_OUT_DIR', str(tmp_path / 'ui-output'))
     monkeypatch.setattr(sys, 'argv', ['product_basics.py', '--app', str(app), '--receipt', str(receipt), '--ui-only'])
     observations = iter([{'owner': 'original'}, {'owner': 'changed' if changed else 'original'}])
     monkeypatch.setattr(module, 'owner', lambda: next(observations))
+    ran, removed = [], []
 
     def run(argv, **kwargs):
+        argv = [str(a) for a in argv]
+        # extension_guard's read-backs (73ffb24) go through the same subprocess.run: answer them the way the system
+        # does. Nothing here reaches the real pluginkit or lsregister.
+        if argv[0] == 'pluginkit' and '-m' in argv:
+            copy = ran and second_copy and not removed
+            extra = INSTALLED_LINE.replace('/Applications/Tempo.app', str(Path(ran[0][3]).parents[2])) if copy else ''
+            return subprocess.CompletedProcess(argv, 0, INSTALLED_LINE + extra, '')
+        if argv[0] == 'pluginkit' and '-r' in argv:
+            removed.append(argv[-1])
+        if argv[0].endswith('/lsregister') and '-dump' in argv:
+            return subprocess.CompletedProcess(argv, 0, 'path:                       /Applications/Tempo.app (0x1a2b)\n', '')
         if '--ui-self-test' in argv:
+            ran.append(argv)
             output = Path(kwargs['env']['SOP_OUT_DIR'])
             output.mkdir()
             output.joinpath('ui-self-test.json').write_text(json.dumps({'checks': {
@@ -127,9 +174,14 @@ def test_ui_only_exit_includes_final_owner_preservation_check(product, monkeypat
         return subprocess.CompletedProcess(argv, 0, json.dumps({'ok': True, 'settings': {'speed': 1.75}}), '')
 
     monkeypatch.setattr(module.subprocess, 'run', run)
-    assert module.main() == (1 if changed else 0)
+    assert module.main() == (1 if changed or second_copy else 0)
+    assert ran and ran[0][0] == '/usr/bin/sandbox-exec', 'the offscreen self-test must run inside the no-registration sandbox'
     detail = json.loads((tmp_path / 'ui-output/native_ui.detail.json').read_text())
     assert detail['checks']['settings.production_bytes_unchanged'] is (not changed)
+    # A copy of the extension that appears during the run is taken out again and still fails the run.
+    assert detail['checks']['system.no_second_extension'] is (not second_copy)
+    fixture_app = Path(ran[0][3]).parents[2]
+    assert removed == ([str(fixture_app / 'Contents/PlugIns/TempoExtension.appex')] if second_copy else [])
 
 
 @pytest.mark.parametrize('ui_only', [False, True])

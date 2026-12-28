@@ -34,8 +34,7 @@ final class Relay {
             case "next":
                 self.release(profile)
                 self.listen()
-                if let request = self.pending(for: profile) {
-                    try? FileManager.default.removeItem(at: Mailbox.request)
+                if let request = self.take(for: profile) {
                     self.arm(adding: profile)
                     writeReply()
                     answer(request)
@@ -71,27 +70,34 @@ final class Relay {
         parked.removeValue(forKey: profile)?.answer(["t": "idle"])
     }
 
-    /// The request the command line left, if it is fresh and meant for this profile.
-    private func pending(for profile: String) -> [String: Any]? {
-        guard let request = Mailbox.read(Mailbox.request), let id = request["id"] as? String, Relay.plain(id),
-              let action = request["action"] as? String else { return nil }
-        let age = Date().timeIntervalSince1970 - (request["at"] as? Double ?? 0)
-        guard age >= -2, age <= Mailbox.requestLifetime else {
-            try? FileManager.default.removeItem(at: Mailbox.request)
-            return nil
+    /// The oldest request the command line left that is fresh and meant for this profile, taken out of the
+    /// mailbox: only the file that was read is removed. One that names no profile is for the default one.
+    private func take(for profile: String) -> [String: Any]? {
+        let waiting = Mailbox.requests()
+            .compactMap { file in Mailbox.read(file).map { (file: file, request: $0, at: $0["at"] as? Double ?? 0) } }
+            .sorted { $0.at < $1.at }
+        for (file, request, at) in waiting {
+            guard let id = request["id"] as? String, Relay.plain(id), let action = request["action"] as? String else { continue }
+            let age = Date().timeIntervalSince1970 - at
+            guard age >= -2, age <= Mailbox.requestLifetime else {
+                try? FileManager.default.removeItem(at: file)
+                continue
+            }
+            let wanted = request["profile"] as? String ?? ""
+            guard wanted.isEmpty || wanted == "Default" ? profile.isEmpty
+                    : wanted.caseInsensitiveCompare(profile) == .orderedSame else { continue }
+            // Gone already: the command gave up on it in the meantime.
+            guard (try? FileManager.default.removeItem(at: file)) != nil else { continue }
+            return ["t": "cmd", "id": id, "action": action]
         }
-        let wanted = request["profile"] as? String ?? ""
-        guard wanted.isEmpty || wanted.caseInsensitiveCompare(profile) == .orderedSame
-                || (wanted == "Default" && profile.isEmpty) else { return nil }
-        return ["t": "cmd", "id": id, "action": action]
+        return nil
     }
 
+    /// Notifications that come close together arrive as one, so every parked message is looked at.
     private func deliver() {
-        for profile in parked.keys.sorted() {   // "" sorts first: the default profile answers when none is named
-            guard let request = pending(for: profile), let waiting = parked.removeValue(forKey: profile) else { continue }
-            try? FileManager.default.removeItem(at: Mailbox.request)
-            waiting.answer(request)
-            return
+        for profile in parked.keys.sorted() {
+            guard let request = take(for: profile) else { continue }
+            parked.removeValue(forKey: profile)?.answer(request)
         }
     }
 
@@ -102,10 +108,11 @@ final class Relay {
         notify_register_dispatch(Mailbox.bell, &token, queue) { [weak self] _ in self?.deliver() }
     }
 
-    /// A reply nobody collected (the command that asked was stopped) is removed after a minute.
+    /// A reply nobody collected (the command that asked was stopped), or a request nobody took, is removed
+    /// after a minute.
     private func sweep() {
         let files = (try? FileManager.default.contentsOfDirectory(at: Mailbox.folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for file in files where file.lastPathComponent.hasPrefix("reply-") {
+        for file in files where file.lastPathComponent.hasPrefix("reply-") || file.lastPathComponent.hasPrefix("request-") {
             let written = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             if Date().timeIntervalSince(written) > 60 { try? FileManager.default.removeItem(at: file) }
         }

@@ -12,3 +12,7 @@ Tests/fixtures/
 .venv/
 __pycache__/
 /icon/AppIcon.iconset/
+# 机器每次构建、验收重写的回执：留在盘上，不入库（2026-12-22）；perf/lightweight.json 照旧入库
+**/perf/acceptance/
+**/perf/*-receipt*.json
+**/perf/delivery-evidence.json

@@ -20,5 +20,8 @@ fi
 "$HARNESS" "$PWD/Extension/Resources" "$PWD/Tests"
 "$HARNESS" "$PWD/Extension/Resources" "$PWD/Tests" --no-page-engine
 
+# The panel's script on a stand-in document (needs node; the checks above do not cover the panel).
+if command -v node >/dev/null; then node Tests/popup-node.js; fi
+
 # The settings commands, against a throwaway store.
 bash Tests/cli.sh

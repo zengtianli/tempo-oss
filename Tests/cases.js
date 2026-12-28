@@ -110,6 +110,24 @@ window.dispatchEvent(new Event('focus'));
 await sleep(100);
 check('the page reads the settings again when it gets the focus', near(v.playbackRate, 3), v.playbackRate);
 
+check('a page without frames has nobody to pass that on to', !query().sent.some((m) => m.t === 'reread'));
+const frame = document.body.appendChild(document.createElement('iframe'));
+window.dispatchEvent(new Event('focus'));
+check('with frames, the one that got the focus passes it on to the tab', query().sent.filter((m) => m.t === 'reread').length === 1);
+frame.remove();
+
+// Coming back from the page cache: the page in between has set the tab's badge, and pagehide said "no media".
+await sleep(100);
+const sentBefore = query().sent.length;
+window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }));
+await sleep(100);
+check('an ordinary pageshow sends nothing', query().sent.length === sentBefore, JSON.stringify(query().sent.slice(sentBefore)));
+window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+await sleep(100);
+const back = query().sent.slice(sentBefore);
+check('back from the page cache, the badge and the media of this frame are reported again',
+  back.some((m) => m.t === 'badge' && m.text === '3') && back.some((m) => m.t === 'media' && m.has === true), JSON.stringify(back));
+
 // The `tempo` command. Its requests arrive as messages from the background page and go through the same
 // run() as the keys above; the reply says what the player really did.
 await sleep(450);

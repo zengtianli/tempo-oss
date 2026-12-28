@@ -97,7 +97,9 @@ func run(_ file: String, in contentWorld: WKContentWorld) -> [Check] {
         case .failure(let error): problem = "\(error)"
         }
     }
-    guard spin(40, until: { output != nil || problem != nil }), let json = output,
+    // WebKit slows the timers of a page that is never on screen, so a 50 ms sleep can take a second: cases.js needs about
+    // 40 s on an idle machine and more under load.
+    guard spin(120, until: { output != nil || problem != nil }), let json = output,
           let checks = try? JSONDecoder().decode([Check].self, from: Data(json.utf8)), !checks.isEmpty else {
         print("FAIL  \(file) did not finish: \(problem ?? "timeout or empty result")")
         var partial: String?

@@ -25,26 +25,30 @@ api.runtime.onMessage.addListener((m, sender, sendResponse) => {
   if (!m || tabId == null) return;
   const frameId = sender.frameId || 0;
   let frames = mediaFrames.get(tabId);
-  const unknown = !frames;
-  if (unknown) mediaFrames.set(tabId, (frames = new Set()));
+  if (!frames) {
+    // Whatever message woke this page, the empty set is not what the tab has: ask before anyone relies on it.
+    mediaFrames.set(tabId, (frames = new Set()));
+    cast(tabId, { t: 'rollcall' });
+  }
 
   switch (m.t) {
     case 'hello':
       if (frameId === 0) frames.clear();   // a new top document: earlier frames are gone
-      if (unknown) cast(tabId, { t: 'rollcall' });
       sendResponse({ has: frames.size > 0 });
       break;
     case 'media':
       if (m.has) frames.add(frameId);
       else frames.delete(frameId);
       cast(tabId, { t: 'tabmedia', has: frames.size > 0 });
-      if (unknown) cast(tabId, { t: 'rollcall' });
       break;
     case 'relay':
       cast(tabId, { t: 'cmd', name: m.name, value: m.value });
       break;
     case 'indicate':
       cast(tabId, { t: 'indicate', text: m.text });
+      break;
+    case 'reread':
+      cast(tabId, { t: 'reread' });
       break;
     case 'badge':
       badge(tabId, m.text || '');

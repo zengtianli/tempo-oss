@@ -161,6 +161,22 @@
         }
       }
     },
+    "Import Settings…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Settings…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入配置…"
+          }
+        }
+      }
+    },
     "In Safari’s Tempo toolbar panel, open Shortcuts & Settings. The tempo keys and bind commands use the same settings.": {
       "localizations": {
         "en": {
@@ -653,6 +669,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "读不到扩展状态，请先打开一次 Safari 后重试。"
+          }
+        }
+      }
+    },
+    "Unable to open the extension settings. In Safari, open Settings → Extensions and look for Tempo. If it is not listed, make sure Tempo is in the Applications folder.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to open the extension settings. In Safari, open Settings → Extensions and look for Tempo. If it is not listed, make sure Tempo is in the Applications folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打不开 Safari 的扩展设置。请在 Safari 的“设置 → 扩展”里找 Tempo；列表里没有时，确认 Tempo 在“应用程序”文件夹里。"
           }
         }
       }

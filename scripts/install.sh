@@ -54,6 +54,28 @@ elif pgrep -f "^$DEST/Contents/MacOS/Tempo" >/dev/null; then
   exit 1
 fi
 
+# Until the new copy is in place and verified, any exit puts the previous one back (and reopens it if it was open).
+INSTALLED=0
+COPYING=0
+PREVIOUS=''
+put_back() {
+  [ "$INSTALLED" = 0 ] || return 0
+  set +e
+  if [ "$COPYING" = 1 ]; then rm -rf "$DEST"; fi
+  if [ -n "$PREVIOUS" ] && [ -e "$PREVIOUS" ]; then
+    if [ ! -e "$DEST" ] && mv "$PREVIOUS" "$DEST"; then
+      "$LSREGISTER" -f -R -trusted "$DEST"
+      pluginkit -a "$DEST/$APPEX"
+      echo "Install failed; the previous copy is back at $DEST." >&2
+    else
+      echo "Install failed, and the previous copy could not be put back. Move it yourself: $PREVIOUS -> $DEST" >&2
+    fi
+  fi
+  if [ -f "$REPLACE" ] && [ -e "$DEST" ]; then python3 "$REPLACE" reopen "$DEST" --state "$REPLACE_STATE"; fi
+  rm -f "$REPLACE_STATE"
+}
+trap put_back EXIT
+
 # What an upgrade does to the settings Safari keeps for the extension has not been watched yet, so they are
 # read out first (read-only, with the build being installed; 0.1.2 and later can) and checked at the end.
 SETTINGS="$PWD/build/settings/before-install-$(date +%Y%m%d-%H%M%S).json"
@@ -65,6 +87,7 @@ if [ -e "$DEST" ]; then
   OLD="$(defaults read "$DEST/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo unknown)"
   BACKUP="$HOME/.Trash/tempo-$OLD-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$BACKUP"
+  PREVIOUS="$BACKUP/$(basename "$DEST")"
   if [ -O "$DEST" ]; then
     mv "$DEST" "$BACKUP/"
   else
@@ -74,9 +97,11 @@ if [ -e "$DEST" ]; then
   echo "previous copy moved to $BACKUP"
 fi
 
+COPYING=1
 ditto "$APP" "$DEST"
 [ "$CHAPTER_GUARD" = 0 ] || chapter local-install check --app tempo --direct --require-installed --json
 codesign --verify --deep --strict "$DEST"
+INSTALLED=1
 "$LSREGISTER" -f -R -trusted "$DEST"
 pluginkit -a "$DEST/$APPEX"
 
@@ -94,9 +119,11 @@ elif [ -L "$LINK" ] || [ ! -f "$LINK" ] || [ "$(cat "$LINK")" != "$OLD_WRAPPER" 
   echo "Existing CLI entry left as it is; inspect it before replacing: $LINK" >&2
 fi
 
-if [ -f keys.json ]; then
+# The installed copy, not this checkout: an install run from a temporary checkout left a dead link once the checkout
+# was deleted (Lumen, 2026-12-10). build.sh puts keys.json into the app.
+if [ -f "$DEST/Contents/Resources/keys.json" ]; then
   mkdir -p "$HOME/.config/mackit/keys.d"
-  ln -sfn "$PWD/keys.json" "$HOME/.config/mackit/keys.d/tempo.json"
+  ln -sfn "$DEST/Contents/Resources/keys.json" "$HOME/.config/mackit/keys.d/tempo.json"
 fi
 echo "installed $(defaults read "$DEST/Contents/Info" CFBundleShortVersionString) to $DEST"
 [ -f "$REPLACE" ] && python3 "$REPLACE" reopen "$DEST" --state "$REPLACE_STATE"

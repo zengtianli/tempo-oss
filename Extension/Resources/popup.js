@@ -113,8 +113,12 @@
     $('speed').addEventListener('click', () => setSpeed(T.target(cfg, host, 'reset')));
     $('siteRule').addEventListener('change', (e) => save(T.rulePatch(cfg, host, e.target.checked)));
     $('siteOff').addEventListener('change', (e) => save(T.offPatch(cfg, host, e.target.checked)));
-    $('step').addEventListener('change', (e) => save({ step: Number(e.target.value) }));
-    $('seek').addEventListener('change', (e) => save({ seek: Number(e.target.value) }));
+    // Return leaves the field focused, and render() does not touch a focused field: show the value in effect here.
+    for (const k of ['step', 'seek']) $(k).addEventListener('change', (e) => {
+      const value = T.normalize({ [k]: Number(e.target.value) })[k];
+      save({ [k]: value });
+      e.target.value = value;
+    });
     $('indicator').addEventListener('change', (e) => save({ indicator: e.target.checked }));
     $('remote').addEventListener('change', (e) => save({ remote: e.target.checked }));
 
@@ -135,8 +139,9 @@
       }
       let raw;
       try { raw = JSON.parse($('io').value); } catch { return note(message('import_invalid')); }
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return note(message('import_invalid'));
-      await save(T.normalize(raw));
+      const patch = T.importPatch(raw);
+      if (!patch) return note(message('import_invalid'));
+      await save(patch);
       note(message('import_done'));
     });
     $('defaults').addEventListener('click', async () => {
@@ -145,9 +150,9 @@
         return note(message('defaults_confirm'));
       }
       confirmReset = 0;
-      await api.storage.local.clear();
-      cfg = T.normalize({});
-      render();
+      // Written over the old values, not storage.clear(): Safari deletes the store's files for that, and the app's
+      // iCloud sync takes a new store without settings for a lost one and puts the old values back.
+      await save(T.normalize({}));
       note(message('defaults_done'));
     });
     document.addEventListener('keydown', onKeyDown, true);

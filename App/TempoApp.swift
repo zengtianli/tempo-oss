@@ -1,5 +1,7 @@
 import SafariServices
 import SwiftUI
+import UniformTypeIdentifiers
+import OSLog
 
 /// Tempo lives in Safari. This app only carries the extension, reports whether it is switched on and
 /// opens the right Safari settings page.
@@ -7,14 +9,14 @@ let extensionIdentifier = "cyou.tianli.tempo.extension"
 
 /// Safari lists an extension from outside the App Store only when its app is notarized. Safari's own state
 /// call still answers "not enabled" for a build it has not listed, so this is checked separately.
-func isNotarized() -> Bool {
+func isNotarized(_ url: URL = Bundle.main.bundleURL) -> Bool {
     #if APP_STORE
     // Store distribution is validated by Apple, not Developer ID notarization.
     return true
     #else
     var code: SecStaticCode?
     var requirement: SecRequirement?
-    guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess, let code,
+    guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
           SecRequirementCreateWithString("notarized" as CFString, [], &requirement) == errSecSuccess,
           let requirement else { return false }
     return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
@@ -63,6 +65,18 @@ enum Main {
 
     static func main() {
         #if !APP_STORE
+        if CommandLine.arguments.dropFirst().first == "-lane_quiet", LaneSignal.quiet,
+           Bundle.main.bundleIdentifier == "cyou.tianli.tempo.lane" {
+            let scratch = Bundle.main.bundleURL.deletingLastPathComponent()
+            setenv("APP_LIFECYCLE_SUPPORT_DIR", scratch.appendingPathComponent("support").path, 1)
+            setenv("APP_LIFECYCLE_CLOUD_DIR", scratch.appendingPathComponent("cloud").path, 1)
+            setenv("TEMPO_STORE", scratch.appendingPathComponent("LocalStorage.db").path, 1)
+            if CommandLine.arguments.contains("--container-ready"),
+               let installed = UserDefaults.standard.string(forKey: "tempo_source_app") {
+                quietLaunch(installed: URL(fileURLWithPath: installed))
+            }
+            openWindow()
+        }
         if CommandLine.arguments.dropFirst().first == "--l10n-self-test" { TempoLocalizationAcceptance.run() }
         if CommandLine.arguments.dropFirst().first == "--ui-self-test" { TempoBasics.selfTest(); exit(0) }
         if CommandLine.arguments.dropFirst().first == "--update-source-self-test" { TempoBasics.liveUpdateSelfTest() }
@@ -136,10 +150,45 @@ enum Main {
         }
         let deadline = Date().addingTimeInterval(8)
         while !done && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
-        print(done ? line : "Tempo: Safari did not answer within 8 s")
+        if !done {
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            line = json
+                ? "{\"version\":\"\(version)\",\"enabled\":null,\"error\":\"Safari did not answer within 8 s\"}"
+                : "Tempo: Safari did not answer within 8 s"
+        }
+        print(line)
         exit(code)
         #endif
     }
+
+    #if !APP_STORE
+    /// The shared sampler launches a private LSUIElement clone. Mount the normal main view
+    /// offscreen and use the real Safari reply and its layout as the readiness boundary.
+    @MainActor static func quietLaunch(installed: URL) -> Never {
+        setenv("TEMPO_RESOURCES", installed.appendingPathComponent("Contents/PlugIns/TempoExtension.appex/Contents/Resources").path, 1)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        app.finishLaunching()
+        TempoBasics.shared.install()
+
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        var announced = false
+        let root = ContentView(source: installed) {
+            guard !announced, let host = window.contentView else { return }
+            host.layoutSubtreeIfNeeded()
+            guard !host.bounds.isEmpty, !window.isVisible else { return }
+            announced = true
+            let run = UserDefaults.standard.string(forKey: "tempo_sample") ?? ""
+            Logger(subsystem: Bundle.main.bundleIdentifier!, category: "readiness").notice("lane-ready \(run, privacy: .public)")
+        }
+        let host = NSHostingView(rootView: root)
+        window.contentView = host
+        window.setContentSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        withExtendedLifetime(window) { app.run() }
+        exit(0)
+    }
+    #endif
 }
 
 struct TempoApp: App {
@@ -153,7 +202,29 @@ struct TempoApp: App {
     }
 }
 
+extension Notification.Name {
+    /// "Refresh" means the whole app: ⌘R (Actions › Refresh) re-reads the settings window's values and posts this,
+    /// and the main window asks Safari again. The name lives here because the App Store edition is built
+    /// without TempoBasics.swift.
+    static let tempoRefresh = Notification.Name("cyou.tianli.tempo.refresh")
+}
+
+/// The one place the window asks Safari whether the extension is switched on. The offscreen self-test puts
+/// its own answer here, so no test talks to Safari.
+enum ExtensionState {
+    static var ask: (@escaping (_ enabled: Bool?, _ failed: Bool) -> Void) -> Void = { answer in
+        SFSafariExtensionManager.getStateOfSafariExtension(withIdentifier: extensionIdentifier) { state, error in
+            answer(state?.isEnabled, error != nil)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    #if !APP_STORE
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        LaneSignal.enterQuietIfAsked()
+    }
+    #endif
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if !APP_STORE
         TempoBasics.shared.install()
@@ -167,10 +238,12 @@ struct ContentView: View {
     @State private var problem: String?
     private let notarized: Bool
     private let observesSafari: Bool
+    private var statusApplied: (() -> Void)?
 
-    init() {
-        notarized = isNotarized()
+    init(source: URL = Bundle.main.bundleURL, statusApplied: (() -> Void)? = nil) {
+        notarized = isNotarized(source)
         observesSafari = true
+        self.statusApplied = statusApplied
     }
 
     /// Uses the production view without contacting Safari or opening a window during visual acceptance.
@@ -208,6 +281,7 @@ struct ContentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Open Safari Extension Settings") { openSettings() }
+                        .accessibilityIdentifier("main.safariSettings")
                         .keyboardShortcut(.defaultAction)
                         .fixedSize()
                 }
@@ -252,13 +326,33 @@ struct ContentView: View {
                 .foregroundStyle(.tertiary)
             #if !APP_STORE
             // The standard settings entry: the same 设置… window ⌘, opens (swift-shared「标准设置入口模块」).
-            Button("Settings…") { AppLifecycleUI.openStandardSettings() }
+            HStack {
+                Button("Settings…") { AppLifecycleUI.openStandardSettings() }
+                    .accessibilityIdentifier("main.settings")
+                Button("Import Settings…") { TempoBasics.shared.chooseImport() }
+                    .accessibilityIdentifier("main.importSettings")
+            }
             #endif
         }
         .padding(22)
         .frame(width: 500)
+        #if !APP_STORE
+        // cacheDisplay captures the content view without the system window's backdrop.
+        .background { if LaneSignal.quiet { Color(nsColor: .windowBackgroundColor) } }
+        .task { LaneSignal.applyWindowFrame() }
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            TempoImport.receiveDrop(providers) { result in
+                switch result {
+                case .success(let urls): TempoBasics.shared.previewImport(urls)
+                case .failure(let error): NSAlert(error: error).runModal()
+                }
+            }
+        }
+        #endif
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        // ⌘R: the same key refreshes this window too, not only the settings window.
+        .onReceive(NotificationCenter.default.publisher(for: .tempoRefresh)) { _ in refresh() }
     }
 
     private var statusColor: Color {
@@ -280,15 +374,31 @@ struct ContentView: View {
 
     private func refresh() {
         guard observesSafari else { return }
-        SFSafariExtensionManager.getStateOfSafariExtension(withIdentifier: extensionIdentifier) { state, error in
+        ExtensionState.ask { isEnabled, failed in
             DispatchQueue.main.async {
-                enabled = state?.isEnabled
-                problem = error == nil ? nil : String(localized: "Unable to check the extension. Open Safari, then try again.")
+                enabled = isEnabled
+                problem = failed ? String(localized: "Unable to check the extension. Open Safari, then try again.") : nil
+                // Any reply counts, as on the normal path below: Safari answers the sampler's renamed clone
+                // with SFErrorDomain 1 (no such extension), so waiting for "enabled" never ended.
+                if let statusApplied, isEnabled != nil || failed {
+                    DispatchQueue.main.async(execute: statusApplied)
+                }
+                #if !APP_STORE
+                // The installed cold-start sampler has its own post-layout, per-run receipt.
+                if statusApplied == nil && (isEnabled != nil || failed) {
+                    LaneSignal.ready("extensionStatus")
+                }
+                #endif
             }
         }
     }
 
     private func openSettings() {
-        SFSafariApplication.showPreferencesForExtension(withIdentifier: extensionIdentifier) { _ in }
+        SFSafariApplication.showPreferencesForExtension(withIdentifier: extensionIdentifier) { error in
+            guard error != nil else { return }
+            DispatchQueue.main.async {
+                problem = String(localized: "Unable to open the extension settings. In Safari, open Settings → Extensions and look for Tempo. If it is not listed, make sure Tempo is in the Applications folder.")
+            }
+        }
     }
 }

@@ -70,6 +70,7 @@ enum CLI {
                 do 退出 1 时的 error.code：no_media（当前标签页没有视频或音频）、site_off、tempo_off、
                   not_allowed（网页或 Safari 不接受没有真人按键的播放或画中画）、not_video、unsupported、no_mark、
                   failed。
+        config import、config sync 写不进 Safari 时退出 1，error.code 是 apply_failed：配置已由 Tempo 记下，之后会重试。
         命令通道（tempo set remote on，面板“快捷键与设置”里同一个开关，默认关）：打开后，有视频或音频的页面
           会让扩展的后台页保持待命，page 与 do 才够得着它，写命令也会通知所有打开着的页面立即生效
           （"live": true）。只要没有这样的页面，或开关关着，就没有任何东西待命。开关用命令打开后，已打开的
@@ -155,7 +156,7 @@ enum CLI {
 
         if remotes.contains(command) {
             input["dry"] = false
-            input["remote"] = try Remote.send(action: command == "page" ? "page" : positionals[0], profile: profile)
+            input["remote"] = try TempoRemote.send(action: command == "page" ? "page" : positionals[0], profile: profile)
             return try engine.run(input)
         }
 
@@ -183,7 +184,7 @@ enum CLI {
             try store.apply(writes: reply.writes, clear: reply.clear)
             try store.commit()
             // Written. Open pages are told to read it now when something on Safari's side is listening.
-            return Remote.nudge(profile: profile) ? reply.live : reply
+            return TempoRemote.nudge(profile: profile) ? reply.live : reply
         } catch {
             store.rollback()
             throw error
@@ -396,8 +397,8 @@ final class Engine {
                 if (input.dry) break;
                 let data;
                 try { data = JSON.parse(input.text); } catch (e) { data = null; }
-                if (!data || typeof data !== 'object' || Array.isArray(data)) failed('bad_config', '这段内容不是有效的配置，原配置没有改动');
-                patch = T.normalize(data);
+                patch = T.importPatch(data);
+                if (!patch) failed('bad_config', '这段内容不是有效的配置，原配置没有改动');
                 break;
               }
               case 'defaults':

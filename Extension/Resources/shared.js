@@ -42,13 +42,17 @@
   const MAX = 16;
 
   const round = (v) => Math.round(v * 100) / 100;
-  const clamp = (v) => Math.min(MAX, Math.max(MIN, round(Number(v) || 1)));
+  // Not a number: 1×. The number 0 is a speed below the minimum (0.1× one step down), so it stops at MIN.
+  const clamp = (v) => Math.min(MAX, Math.max(MIN, round(v === 0 ? 0 : Number(v) || 1)));
   const fmt = (v) => String(round(v)) + '×';
   const plain = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.assign({}, o) : {});
   const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   function normalize(raw) {
-    const c = Object.assign({}, DEFAULTS, plain(raw));
+    // A key removed from storage arrives as undefined (onChanged has no newValue for it): that is the default.
+    const given = plain(raw);
+    for (const k of Object.keys(given)) if (given[k] === undefined) delete given[k];
+    const c = Object.assign({}, DEFAULTS, given);
     c.enabled = c.enabled !== false;
     c.speed = clamp(c.speed);
     c.last = clamp(c.last);
@@ -56,23 +60,53 @@
     c.seek = Math.min(600, Math.max(1, Math.round(Number(c.seek) || DEFAULTS.seek)));
     c.indicator = c.indicator !== false;
     c.remote = c.remote === true;
-    c.rules = plain(c.rules);
+    c.rules = byHost(plain(c.rules));
     for (const k of Object.keys(c.rules)) c.rules[k] = clamp(c.rules[k]);
-    c.off = plain(c.off);
+    c.off = byHost(plain(c.off));
     const keys = plain(c.keys);
     c.keys = {};
     for (const [a] of ACTIONS) c.keys[a] = typeof keys[a] === 'string' ? keys[a] : DEFAULTS.keys[a];
     return c;
   }
 
+  // The storage patch that imports a pasted or saved configuration, or null when it holds no Tempo setting.
+  // Taken: the panel's and `tempo export`'s settings object, `tempo export --json` ({ok, config}), and the full
+  // backup of the app and `tempo config export` ({version, product, values: {'file.0.speed': …}}). The backup
+  // never carries `remote` (it stays with the machine), so importing one leaves that switch as it is.
+  function importPatch(raw) {
+    let given = plain(raw);
+    const backup = given.product !== undefined;
+    if (backup) {
+      const values = given.product === 'cyou.tianli.tempo' ? plain(given.values) : {};
+      given = {};
+      for (const k of Object.keys(values)) if (k.startsWith('file.0.')) given[k.slice('file.0.'.length)] = values[k];
+    } else if (given.ok === true && given.config) given = plain(given.config);
+    if (!Object.keys(DEFAULTS).some((k) => own(given, k))) return null;
+    const patch = normalize(given);
+    if (backup) delete patch.remote;
+    return patch;
+  }
+
   const hostKey = (h) => String(h || '').toLowerCase().replace(/^www\./, '');
 
-  // A rule for example.com also covers its subdomains.
+  // Sites are looked up by hostKey, so an imported www.example.com is kept as example.com. An entry already
+  // under that name wins: it is the one that was in effect.
+  function byHost(map) {
+    const next = {};
+    for (const k of Object.keys(map)) {
+      const h = hostKey(k);
+      if (h === k || !own(map, h)) next[h] = map[k];
+    }
+    return next;
+  }
+
+  // A rule for example.com also covers its subdomains; of several that cover a host, the closest one counts.
   function match(map, host) {
     if (!host) return null;
     if (own(map, host)) return [host, map[host]];
-    for (const k of Object.keys(map)) if (host.endsWith('.' + k)) return [k, map[k]];
-    return null;
+    let hit = null;
+    for (const k of Object.keys(map)) if (host.endsWith('.' + k) && (!hit || k.length > hit[0].length)) hit = [k, map[k]];
+    return hit;
   }
 
   function state(cfg, host) {
@@ -100,22 +134,22 @@
 
   // The remaining settings changes, as storage patches. The popup and the `tempo` command both go through
   // these, so the two cannot drift apart.
+  // Every entry that covers the host goes: with only the closest one removed, a parent domain's still applies.
   function without(map, host) {
     const next = Object.assign({}, map);
-    const hit = match(next, host);
-    if (hit) delete next[hit[0]];
+    for (let hit = match(next, host); hit; hit = match(next, host)) delete next[hit[0]];
     return next;
   }
 
   // "Remember a speed for this site": on keeps `value` (the speed the site plays at now when left out).
   function rulePatch(cfg, host, on, value) {
-    const rules = without(cfg.rules, host);
+    const rules = on ? Object.assign({}, cfg.rules) : without(cfg.rules, host);
     if (on) rules[host] = clamp(value === undefined ? state(cfg, host).speed : value);
     return { rules };
   }
 
   function offPatch(cfg, host, on) {
-    const off = without(cfg.off, host);
+    const off = on ? Object.assign({}, cfg.off) : without(cfg.off, host);
     if (on) off[host] = true;
     return { off };
   }
@@ -183,5 +217,5 @@
     return parts.map((m) => MOD_LABELS[m] || m).join('') + key;
   }
 
-  globalThis.Tempo = { ACTIONS, MEDIA_ACTIONS, DEFAULTS, PRESETS, MIN, MAX, round, clamp, fmt, normalize, hostKey, match, state, speedPatch, target, rulePatch, offPatch, bindPatch, blocked, pageView, outcome, combo, label };
+  globalThis.Tempo = { ACTIONS, MEDIA_ACTIONS, DEFAULTS, PRESETS, MIN, MAX, round, clamp, fmt, normalize, importPatch, hostKey, match, state, speedPatch, target, rulePatch, offPatch, bindPatch, blocked, pageView, outcome, combo, label };
 })();

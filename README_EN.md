@@ -63,6 +63,8 @@ tempo import tempo.json
 tempo --help
 ```
 
+To update help text in the direct-download app’s settings, add `"ui": {"en": {"copy": {"playback.keys": "Edit shortcuts in Tempo’s Safari toolbar panel."}}}` to the full configuration from `tempo export`. Import it and press ⌘R in Settings. The supported locales are `en` and `zh-Hans`. Use `playback.speed` for the speed hint and `playback.keys` for the shortcuts hint. The app reads up to 2 KiB per locale from local settings and uses the bundled translation when the hint is missing or malformed.
+
 Safari creates the store after the first settings write; change an option or import in the panel first. The CLI reports inaccessible storage rather than creating it. If macOS denies your terminal access to Safari data, grant permission yourself in System Settings. Do not commit real settings to a public repository.
 
 The optional command channel is off by default. Enable it with `tempo set remote on` or the panel checkbox 允许 tempo 命令控制当前页的视频, then bring a media page forward or reload it:
@@ -111,8 +113,9 @@ This is a one-way allowlisted snapshot of the development repository, excluding 
 
 No usage data collection. The web extension makes no network calls. Direct app updates read an HTTPS release record anonymously (no account or device data); optional configuration sync uses the system Apple ID and iCloud Drive. Website access locates and adjusts media; `storage` holds local settings and `nativeMessaging` communicates only with the local app extension. The optional channel reads the current tab's hostname and media state; requests and replies remain in its sandbox and are removed after reading. Other local programs with access to that directory can send equivalent requests.
 
-- Optional iCloud settings sync defaults to off. The host's Settings and Updates window synchronizes speed, site rules, media keys and the host refresh key while open, without a persistent background process. The command channel and Safari permissions remain local. Panel export/import remains available between Macs.
+- Optional iCloud settings sync defaults to off. The host's Settings and Updates window synchronizes speed, site rules, media keys and the host refresh key while open, without a persistent background process. Settings from iCloud or an import that cannot be written into Safari yet (no store, busy, or an unknown format) are kept and retried on the next launch, refresh or store change; they are never sent back to iCloud as a local edit. The command channel and Safari permissions remain local. Panel export/import remains available between Macs.
 - `tempo config status --json`, `tempo config export -o file`, `tempo config import file --yes`, `tempo config sync on|off --yes`, `tempo update check --json` and `tempo update options --json` share the native window's implementation. The host refresh shortcut defaults to Command-R and can be disabled or changed without taking system editing shortcuts.
+- Drop files, a folder, ZIP, RAR or 7z onto the main window or choose **Import Settings…**. Restore one full backup at a time. Panel JSON and site-speed lists can be combined. For CSV or TXT, use one site and speed per line (for example `example.org,1.5`). Review recognized files and skipped entries, then confirm to back up and apply. Preview from the CLI with `tempo config import path --dry-run --json` or apply with `--yes`.
 - No per-tab pinned speed, audio effects or video filters; macOS Safari only.
 - Missing extension: check notarization and that the app is in Applications.
 - Inactive shortcuts: check enablement and website access, reload, and leave text fields.

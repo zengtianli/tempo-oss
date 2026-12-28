@@ -6,6 +6,8 @@ const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detai
 const d = T.normalize({});
 check('defaults', d.enabled && d.speed === 1 && d.step === 0.1 && d.keys.faster === 'KeyD', d);
 check('speed is clamped', T.normalize({ speed: 99 }).speed === 16 && T.normalize({ speed: -3 }).speed === 0.1);
+check('zero is below the minimum, not 1x; no value is 1x', T.clamp(0) === 0.1 && T.clamp(null) === 1 && T.clamp('') === 1 && T.clamp('x') === 1);
+check('a removed key goes back to its default', T.normalize({ last: undefined, speed: undefined }).last === 1.5);
 const partial = T.normalize({ keys: { slower: '' } });
 check('a cleared key stays cleared, missing keys get defaults', partial.keys.slower === '' && partial.keys.faster === 'KeyD', partial.keys);
 check('bad shapes fall back', T.normalize({ rules: [1], keys: 'x', step: 'abc' }).step === 0.1);
@@ -16,6 +18,14 @@ check('rule matches a subdomain', T.match(rules, 'live.bilibili.com')[0] === 'bi
 check('rule does not match a lookalike', T.match(rules, 'notbilibili.com') === null);
 check('no host, no rule', T.match(rules, '') === null);
 check('www is dropped', T.hostKey('WWW.YouTube.com') === 'youtube.com');
+
+const imported = T.normalize({ rules: { 'www.youtube.com': 2, 'www.bilibili.com': 3, 'bilibili.com': 1.5 }, off: { 'WWW.Example.com': true } });
+check('an imported www. entry is found; one already under the plain name wins', T.state(imported, T.hostKey('www.youtube.com')).speed === 2
+  && imported.rules['bilibili.com'] === 1.5 && Object.keys(imported.rules).length === 2 && T.state(imported, 'example.com').siteOff, imported);
+for (const order of [['b.example.com', 'example.com'], ['example.com', 'b.example.com']]) {
+  const nested = Object.fromEntries(order.map((k) => [k, k.length]));
+  check('the closest rule wins in any order: ' + order, T.match(nested, 'x.b.example.com')[0] === 'b.example.com' && T.match(nested, 'example.com')[0] === 'example.com');
+}
 
 const cfg = T.normalize({ speed: 1.5, rules, off: { 'example.com': true } });
 check('site rule wins over global', T.state(cfg, 'bilibili.com').speed === 2 && T.state(cfg, 'other.com').speed === 1.5);
@@ -29,10 +39,23 @@ check('speed elsewhere edits the global value, 1x is not remembered as last', gl
 
 check('target', T.target(cfg, 'other.com', 'faster') === 1.6 && T.target(cfg, 'bilibili.com', 'slower') === 1.9
   && T.target(cfg, 'other.com', 'reset') === 1 && T.target(T.normalize({ last: 2.5 }), '', 'reset') === 2.5);
+check('slower stops at the minimum', T.target(T.normalize({ speed: 0.1 }), '', 'slower') === 0.1 && T.target(T.normalize({ speed: 0.25, step: 0.25 }), '', 'slower') === 0.1);
 const ruled = T.rulePatch(cfg, 'other.com', true);
 check('rule patch keeps the current speed, and removes the rule that covers a subdomain',
   ruled.rules['other.com'] === 1.5 && ruled.rules['bilibili.com'] === 2 && !('bilibili.com' in T.rulePatch(cfg, 'live.bilibili.com', false).rules), ruled);
 check('off patch', T.offPatch(cfg, 'other.com', true).off['other.com'] === true && !('example.com' in T.offPatch(cfg, 'a.example.com', false).off));
+const both = T.normalize({ rules: { 'a.example.com': 2, 'example.com': 3, 'other.com': 4 }, off: { 'a.example.com': true, 'example.com': true, 'other.com': true } });
+check('taking a site off a list removes every entry that covers it', JSON.stringify(T.offPatch(both, 'a.example.com', false).off) === '{"other.com":true}'
+  && JSON.stringify(T.rulePatch(both, 'a.example.com', false).rules) === '{"other.com":4}');
+check('changing a rule leaves the parent domain alone', T.rulePatch(both, 'a.example.com', true, 1.5).rules['example.com'] === 3 && T.offPatch(both, 'a.example.com', true).off['example.com'] === true);
+
+const kept = { speed: 2, rules: { 'a.com': 3 } };
+const envelope = { version: 1, product: 'cyou.tianli.tempo', values: { 'file.0.speed': 2, 'file.0.rules': { 'a.com': 3 }, 'default.x': 1 } };
+const fromBackup = T.importPatch(envelope);
+check('import takes a settings object and the --json form of an export', T.importPatch(kept).speed === 2 && T.importPatch({ ok: true, config: kept }).rules['a.com'] === 3);
+check('import takes a full backup and leaves the command channel as it is', fromBackup.speed === 2 && fromBackup.rules['a.com'] === 3 && !('remote' in fromBackup) && !('default.x' in fromBackup), fromBackup);
+check('import refuses what holds no Tempo setting', [null, 3, [1], {}, { a: 1 }, { ok: true, config: {} }, { product: 'cyou.tianli.tempo', values: {} },
+  Object.assign({}, envelope, { product: 'other' })].every((x) => T.importPatch(x) === null));
 const bound = T.bindPatch(d, 'pause', 'KeyS');
 check('binding a taken combination frees it', bound.patch.keys.pause === 'KeyS' && bound.patch.keys.reset === '' && bound.freed === 'reset'
   && T.bindPatch(d, 'pause', '').freed === '' && d.keys.reset === 'KeyS', bound);

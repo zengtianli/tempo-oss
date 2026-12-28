@@ -89,4 +89,24 @@ waiting.resolve({ t: 'idle' });
 await tick();
 check('and nothing is parked afterwards', last().message.t === 'bye' && B.native.length === count + 4);
 
+// Messages between the frames of a tab. Frame 3 has the video and answers the roll call; the tab is one this
+// page has not heard from since it was loaded, as after Safari unloaded it.
+const toTab = (tabId, from) => B.asked.slice(from).filter((a) => a.tabId === tabId).map((a) => a.message);
+B.frames = (tabId, m) => { if (m.t === 'rollcall') setTimeout(() => B.say({ t: 'media', has: true }, tabId, 3), 0); };
+for (const [i, first] of [{ t: 'badge', text: '2' }, { t: 'relay', name: 'forward', value: 10 }, { t: 'indicate', text: '2×' }].entries()) {
+  const tab = 20 + i;
+  let from = B.asked.length;
+  B.say(first, tab, 0);
+  await tick();
+  check(`woken by ${first.t}: the frames are asked which of them have media`, toTab(tab, from).some((m) => m.t === 'rollcall'), toTab(tab, from));
+  check(`woken by ${first.t}: a new frame is told the tab has media`, B.say({ t: 'hello' }, tab, 9).has === true);
+  from = B.asked.length;
+  B.say({ t: 'media', has: false }, tab, 7);
+  check(`woken by ${first.t}: another frame losing its media does not turn the tab off`, toTab(tab, from).every((m) => m.t !== 'tabmedia' || m.has === true), toTab(tab, from));
+}
+const from = B.asked.length;
+B.say({ t: 'reread' }, 20, 0);
+check('a frame that got the focus has every frame of its tab read the settings again', JSON.stringify(toTab(20, from)) === '[{"t":"reread"}]'
+  && B.asked.length === from + 1, B.asked.slice(from));
+
 return JSON.stringify(results);

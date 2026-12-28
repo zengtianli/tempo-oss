@@ -10,7 +10,7 @@ import notify
 /// request is a file in the extension's container plus a notification without content, and it is heard only
 /// while the extension's background page has a message parked (the "remote" setting is on and some open page
 /// has media). When nobody is listening the command says so and exits 5.
-enum Remote {
+enum TempoRemote {
     static func unreachable(_ code: String, _ message: String) -> CLIFailure {
         CLIFailure(exit: 5, code: code, message: message)
     }
@@ -46,7 +46,7 @@ enum Remote {
         let id = UUID().uuidString
         var request: [String: Any] = ["id": id, "action": action, "at": Date().timeIntervalSince1970]
         if profile != "Default" { request["profile"] = profile }
-        guard Mailbox.write(request, to: Mailbox.request) else {
+        guard Mailbox.write(request, to: Mailbox.request(id)) else {
             throw unreachable("mailbox_unwritable", "写不进 Tempo 扩展的收件目录；运行本命令的终端需要“完全磁盘访问权限”")
         }
         notify_post(Mailbox.bell)
@@ -60,7 +60,7 @@ enum Remote {
             }
             usleep(20_000)
         }
-        if Mailbox.read(Mailbox.request)?["id"] as? String == id { try? FileManager.default.removeItem(at: Mailbox.request) }
+        try? FileManager.default.removeItem(at: Mailbox.request(id))
         try? FileManager.default.removeItem(at: reply)
         throw unreachable("no_answer", "Safari 里的 Tempo 在 \(Int(timeout)) 秒内没有回答，请求已撤回；多半是后台页刚被 Safari 回收，把播放页切到前台一次再试")
     }

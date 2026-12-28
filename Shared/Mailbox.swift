@@ -3,9 +3,10 @@ import Foundation
 
 /// The mailbox between the `tempo` command and the app extension, one definition for both sides.
 ///
-/// It is a folder inside the extension's own sandbox container. The command line leaves `request.json`
-/// there and rings a Darwin notification; the extension, which has a native message from the background
-/// page parked (see background.js), answers that message with the request, and writes `reply-<id>.json`
+/// It is a folder inside the extension's own sandbox container. The command line leaves `request-<id>.json`
+/// there (a file per request, so commands that run at once do not overwrite each other) and rings a Darwin
+/// notification; the extension, which has a native message from the background page parked (see
+/// background.js), answers that message with the request, and writes `reply-<id>.json`
 /// when the page's answer comes back. `armed.json` says which extension process is waiting right now.
 /// Nothing is sent anywhere else: the notification carries no data, and the files stay in the container.
 enum Mailbox {
@@ -24,7 +25,11 @@ enum Mailbox {
 
     static var bell: String { "cyou.tianli.tempo.remote.request" + (ProcessInfo.processInfo.environment["TEMPO_REMOTE_TAG"] ?? "") }
 
-    static var request: URL { folder.appendingPathComponent("request.json") }
+    static func request(_ id: String) -> URL { folder.appendingPathComponent("request-\(id).json") }
+    static func requests() -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("request-") && $0.pathExtension == "json" }
+    }
     static var armed: URL { folder.appendingPathComponent("armed.json") }
     static func reply(_ id: String) -> URL { folder.appendingPathComponent("reply-\(id).json") }
 

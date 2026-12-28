@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'perf/acceptance/l10n'
 sys.path.insert(0, str(Path.home() / 'Dev/tools/dev/lib/tools/macapp/ios'))
 import sim_lane
+sys.path.insert(0, str(ROOT / 'scripts/accept'))
+from extension_guard import Guard, sandboxed  # 离屏自检不让系统多登记一份扩展（方案第 1 条）
 
 
 def source_digest():
@@ -49,7 +51,7 @@ def main():
         with sim_lane.BuildSlot('Tempo bilingual offscreen snapshot compiler', wait=0):
             tool.parent.mkdir(parents=True, exist_ok=True)
             run(['swiftc', '-O', '-o', tool, ROOT / 'Tests/snapshot.swift'])
-        with tempfile.TemporaryDirectory(prefix='tempo-l10n-') as work:
+        with tempfile.TemporaryDirectory(prefix='tempo-l10n-') as work, Guard(app) as guard:
             work = Path(work)
             store = work / 'LocalStorage.db'
             with sqlite3.connect(store) as db:
@@ -62,11 +64,14 @@ def main():
                 env = dict(os.environ, TEMPO_L10N_OUT=str(output), TEMPO_L10N_LANGUAGE=language, TEMPO_STORE=str(store),
                            TEMPO_RESOURCES=str(resources), TEMPO_BASICS_SUITE='test.tempo.l10n.' + language,
                            APP_LIFECYCLE_SUPPORT_DIR=str(work / language), TEMPO_REEXEC='1')
-                run([binary, '--l10n-self-test', '-AppleLanguages', f'({language})'], env=env)
+                run(sandboxed([binary, '--l10n-self-test', '-AppleLanguages', f'({language})']), env=env)
                 for name, flags in [('popup', []), ('popup-settings', ['--open-settings']),
                                     ('popup-settings-dark', ['--open-settings', '--dark'])]:
                     run([tool, resources, ROOT / 'Tests', output / (name + '.png'), '--language', language,
                          '--verify-localization', *flags])
+        if guard.problem:
+            print(json.dumps({'ok': False, 'error': guard.problem}, ensure_ascii=False))
+            return 1
         # Flat copies for the cross-product l10n review: en-<screen>.png and zh-<screen>.png.
         for old in OUT.glob('*-*.png'):
             if old.parent == OUT and old.name.split('-', 1)[0] in ('en', 'zh'):

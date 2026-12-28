@@ -68,6 +68,16 @@ def run(*args, stdin=None, env=None):
     return p.returncode, body, p.stdout, p.stderr
 
 
+def requests():
+    return [f for f in os.listdir(mailbox) if f.startswith("request")]
+
+
+def together(*commands):
+    """Starts the commands at once; returns the processes."""
+    full = {**os.environ, "TEMPO_STORE": store, "TEMPO_REEXEC": "1", "TEMPO_NO_WINDOW": "1", **REMOTE}
+    return [subprocess.Popen([cli, *c], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=full) for c in commands]
+
+
 def check(name, ok, detail=""):
     global failed
     if not ok:
@@ -156,6 +166,12 @@ with open(path, "w") as f:
 rc, body, _, _ = run("import", path, "--json")
 check("import from a file goes through the same validation", rc == 0 and stored()["speed"] == 16 and stored()["step"] == 0.1, body)
 
+backup = json.dumps({"version": 1, "product": "cyou.tianli.tempo", "values": {"file.0.speed": 2, "file.0.rules": {"a.com": 3}}})
+run("set", "remote", "on", "--json")
+rc, body, _, _ = run("import", "-", "--json", stdin=backup)
+check("import restores a full backup and keeps the command channel", rc == 0 and stored()["speed"] == 2 and stored()["rules"] == {"a.com": 3} and stored()["remote"] is True, body)
+run("set", "remote", "off", "--json")
+
 fails("a speed that is not a number is a usage error", ["speed", "fast"], 2, "bad_value")
 fails("a speed out of range is a usage error", ["speed", "99"], 2, "out_of_range")
 fails("an unknown command is a usage error", ["frobnicate"], 2, "unknown_command")
@@ -165,6 +181,7 @@ fails("a modifier alone is not a key", ["bind", "pause", "Shift+ShiftLeft"], 2, 
 fails("a bad site is a usage error", ["site", "not a host", "disable"], 2, "bad_site")
 fails("defaults without --yes changes nothing", ["defaults"], 2, "confirmation_required")
 fails("an import that is not a configuration changes nothing", ["import", "-"], 1, "bad_config", stdin="[1, 2]")
+fails("an object without a Tempo setting changes nothing", ["import", "-"], 1, "bad_config", stdin='{"a": 1}')
 fails("a missing import file changes nothing", ["import", os.path.join(work, "nope.json")], 1, "unreadable_file")
 
 before = stored()
@@ -205,6 +222,24 @@ listed = [line.split()[1] for line in out.splitlines() if line.strip().startswit
 check("--help lists every command at the start of a line, and the four things an agent needs",
       rc == 0 and set(listed) == {"status", "show", "page", "keys", "export", "feed", "speed", "on", "site", "set", "bind", "import", "defaults", "do", "config", "update"}
       and "tempo on | off" in out and all(word in out for word in ("读命令", "写命令", "--json 输出", "退出码", "仅在窗口中", "命令通道")), listed)
+# The settings window's 界面语言 row: the shared layer's `config language` reads it and `config language set` changes it,
+# the row's own way of saving it. Isolated (APP_LIFECYCLE_SUPPORT_DIR) the choice lives in a file of that folder.
+check("--help lists the interface language, read and change, at the start of a line",
+      "\n  config language            「界面语言」" in out and "\n  config language set system|zh-Hans|en --yes  " in out
+      and "tempo config language set system|zh-Hans|en --yes [--dry-run] [--json]" in out, out[-800:])
+lang = {"APP_LIFECYCLE_SUPPORT_DIR": os.path.join(work, "lifecycle")}
+rc, body, _, _ = run("config", "language", "--json", env=lang)
+check("config language reads the choice and the choices", rc == 0 and body["ok"] is True and body["language"] == "system"
+      and [c["id"] for c in body["choices"]] == ["system", "zh-Hans", "en"] and body["app_running"] is False, f"exit {rc} {body}")
+rc, body, _, _ = run("config", "language", "set", "en", "--json", env=lang)
+check("config language set without --yes changes nothing: exit 2", rc == 2 and body["error"]["code"] == "confirmation_required"
+      and not os.path.exists(os.path.join(work, "lifecycle/language.plist")), f"exit {rc} {body}")
+rc, body, _, _ = run("config", "language", "set", "en", "--yes", "--json", env=lang)
+check("config language set en --yes saves it", rc == 0 and body["changed"] is True and body["previous"] == "system"
+      and body["language"] == "en" and body["check_with"] == "tempo config language", f"exit {rc} {body}")
+rc, body, _, _ = run("config", "language", "--json", env=lang)
+check("and config language reads it back", rc == 0 and body["language"] == "en"
+      and os.path.exists(os.path.join(work, "lifecycle/language.plist")), f"exit {rc} {body}")
 # `feed` reads a release record with the app's own parser; this plain test build has no Info.plist, so no HTTPS address.
 rc, body, _, _ = run("feed", os.path.join(work, "latest.json"), "--json")
 check("feed in a build without a registered HTTPS update address says so: exit 1",
@@ -276,7 +311,7 @@ try:
     started = time.time()
     fails("a request nobody answers: exit 5, no_answer", ["do", "frameNext"], 5, "no_answer")
     check("and it is withdrawn after the wait, so it cannot run later",
-          not os.path.exists(os.path.join(mailbox, "request.json")) and 2.5 < time.time() - started < 6, time.time() - started)
+          not requests() and 2.5 < time.time() - started < 6, time.time() - started)
     check("no reply files are left behind", sorted(os.listdir(mailbox)) == ["answers.json", "armed.json"], os.listdir(mailbox))
     stale = os.path.join(mailbox, "reply-GONE.json")
     with open(stale, "w") as f:
@@ -284,6 +319,11 @@ try:
     os.utime(stale, (time.time() - 300, time.time() - 300))
     run("page", "--json")
     check("a reply nobody collected is cleared away later", not os.path.exists(stale), os.listdir(mailbox))
+
+    several = together(*[["do", action, "--json"] for action in ("forward", "faster") * 3])
+    outs = [json.loads(p.communicate(timeout=30)[0] or "{}") for p in several]
+    check("commands that run at once each get their own answer", [o.get("action") for o in outs] == ["forward", "faster"] * 3
+          and all(o.get("ok") for o in outs), outs)
 
     rc, body, _, _ = run("speed", "1.5", "--json")
     check("a write tells open pages to read it at once: live", rc == 0 and stored()["speed"] == 1.5 and body["live"] is True, body)
@@ -294,7 +334,7 @@ try:
     started = time.time()
     fails("in a profile where nobody is listening the request is not sent, and no other profile answers it",
           ["page", "--profile", "0AB1"], 5, "channel_asleep")
-    check("and that is known without waiting", time.time() - started < 1.5 and not os.path.exists(os.path.join(mailbox, "request.json")), time.time() - started)
+    check("and that is known without waiting", time.time() - started < 1.5 and not requests(), time.time() - started)
 finally:
     safari.kill()
     safari.wait()
@@ -306,7 +346,17 @@ fails("but a listener that is gone does not count: channel_asleep", ["page"], 5,
 with open(os.path.join(mailbox, "armed.json"), "w") as f:
     json.dump({"pid": os.getpid(), "at": time.time(), "profiles": [""]}, f)
 fails("nobody takes the request: exit 5, no_answer", ["do", "forward"], 5, "no_answer")
-check("and the command takes its request back", not os.path.exists(os.path.join(mailbox, "request.json")), os.listdir(mailbox))
+check("and the command takes its request back", not requests(), os.listdir(mailbox))
+with open(os.path.join(mailbox, "armed.json"), "w") as f:
+    json.dump({"pid": os.getpid(), "at": time.time(), "profiles": [""]}, f)
+several = together(["do", "forward"], ["do", "mute"])
+deadline = time.time() + 2.5
+while len(requests()) < 2 and time.time() < deadline:
+    time.sleep(0.02)
+check("two commands at once leave two requests; neither overwrites the other", len(requests()) == 2, os.listdir(mailbox))
+for p in several:
+    p.communicate(timeout=30)
+check("and each takes its own back", not requests(), os.listdir(mailbox))
 with open(os.path.join(mailbox, "armed.json"), "w") as f:
     json.dump({"pid": os.getpid(), "at": time.time() - 120, "profiles": [""]}, f)
 fails("a mark that has not been refreshed for long does not count either", ["page"], 5, "channel_asleep")
@@ -319,6 +369,114 @@ check("a write with nobody listening is not live and does not wait", rc == 0 and
 rc, body, _, _ = run("set", "remote", "off", "--json")
 check("set remote off", rc == 0 and stored()["remote"] is False and body["settings"]["remote"] is False, body)
 fails("an unknown setting names the ones there are", ["set", "volume", "3"], 2, "unknown_setting")
+
+# iCloud settings sync against a folder standing in for iCloud Drive and a throwaway preferences suite: what came from the
+# cloud and could not be written into the store is never taken for a change made here and sent back.
+suite = f"test.tianli.tempo.cli.{os.getpid()}"
+cloud = os.path.join(work, "cloud", "cyou.tianli.tempo.json")
+SYNC = {"APP_LIFECYCLE_SUPPORT_DIR": os.path.join(work, "sync"), "APP_LIFECYCLE_CLOUD_DIR": os.path.dirname(cloud), "TEMPO_BASICS_SUITE": suite}
+
+
+def cloud_values():
+    with open(cloud) as f:
+        return json.load(f)["values"]
+
+
+def cloud_edit(**values):
+    with open(cloud) as f:
+        body = json.load(f)
+    body["values"].update({"file.0." + k: v for k, v in values.items()})
+    with open(cloud, "w") as f:
+        json.dump(body, f)
+
+
+def layout(version):
+    db = sqlite3.connect(store)
+    db.execute(f"PRAGMA user_version = {version}")
+    db.commit()
+    db.close()
+
+
+try:
+    seed({"speed": 2, "step": 0.2})
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("sync on sends the settings to the cloud", rc == 0 and body["ok"] is True and cloud_values()["file.0.speed"] == 2, f"exit {rc} {body}")
+    run("config", "sync", "off", "--yes", "--json", env=SYNC)
+    cloud_edit(speed=2.5, rules={"example.com": 1.25})
+    layout(3)   # readable, not writable
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("sync that cannot write into Safari says so: exit 1, apply_failed", rc == 1 and body["ok"] is False and body["error"]["code"] == "apply_failed"
+          and stored()["speed"] == 2, f"exit {rc} {body}")
+    run("config", "status", "--json", env=SYNC)
+    rc, body, _, _ = run("config", "sync", "off", "--yes", "--json", env=SYNC)
+    check("turning sync off works while a value still waits for Safari", rc == 0 and body["ok"] is True and body["sync_enabled"] is False, f"exit {rc} {body}")
+    layout(2)
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("the next pass writes it into Safari and leaves the cloud copy alone", rc == 0 and stored()["speed"] == 2.5
+          and stored()["rules"] == {"example.com": 1.25} and cloud_values()["file.0.speed"] == 2.5
+          and cloud_values()["file.0.rules"] == {"example.com": 1.25}, f"exit {rc} {body} {stored()}")
+
+    # Safari lost the store and made a new one for a single change: that change counts, the defaults around it do not.
+    seed({"speed": 1.5, "last": 1.5})
+    run("config", "sync", "off", "--yes", "--json", env=SYNC)
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("a store made anew keeps its one change and gets the rest back", rc == 0 and stored()["speed"] == 1.5 and stored()["step"] == 0.2
+          and stored()["rules"] == {"example.com": 1.25} and cloud_values()["file.0.speed"] == 1.5
+          and cloud_values()["file.0.rules"] == {"example.com": 1.25}, f"exit {rc} {body} {stored()}")
+    # A reset in the same store is a choice, not a loss.
+    _, initial, _, _ = run("defaults", "--yes", "--json")
+    run("config", "sync", "off", "--yes", "--json", env=SYNC)
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("tempo defaults still resets the cloud copy too", rc == 0 and cloud_values()["file.0.speed"] == 1 and cloud_values()["file.0.rules"] == {}, cloud_values())
+
+    # So is the panel's reset, which writes every default over what the store held (popup.js): twice, as the first one
+    # used to come back from the cloud copy.
+    for speed in (2.5, 1.75):
+        run("speed", str(speed), "--json")
+        run("site", "a.com", "2", "--json")
+        run("config", "sync", "off", "--yes", "--json", env=SYNC)
+        run("config", "sync", "on", "--yes", "--json", env=SYNC)
+        before = cloud_values()["file.0.speed"]
+        db = sqlite3.connect(store)
+        db.executemany("INSERT OR REPLACE INTO extension_storage VALUES (?, ?)", [(k, json.dumps(v)) for k, v in initial["settings"].items()])
+        db.commit()
+        db.close()
+        run("config", "sync", "off", "--yes", "--json", env=SYNC)
+        rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+        check(f"the panel's reset from {speed} stays and reaches the cloud", rc == 0 and before == speed and stored()["speed"] == 1 and stored()["rules"] == {}
+              and cloud_values()["file.0.speed"] == 1 and cloud_values()["file.0.rules"] == {}, f"exit {rc} {before} {stored()} {cloud_values()}")
+
+    # One change here, another on the other Mac, neither seen by the other yet: both stay.
+    run("config", "sync", "off", "--yes", "--json", env=SYNC)
+    run("speed", "3", "--json")
+    cloud_edit(step=0.5)
+    rc, body, _, _ = run("config", "sync", "on", "--yes", "--json", env=SYNC)
+    check("a change here and one from the cloud both stay", rc == 0 and stored()["speed"] == 3 and stored()["step"] == 0.5
+          and cloud_values()["file.0.speed"] == 3 and cloud_values()["file.0.step"] == 0.5, f"exit {rc} {body} {stored()}")
+    run("config", "sync", "off", "--yes", "--json", env=SYNC)
+
+    saved = os.path.join(work, "backup.json")
+    run("config", "export", "-o", saved, "--json", env=SYNC)
+    run("speed", "2", "--json")
+    layout(3)
+    rc, body, _, _ = run("config", "import", saved, "--yes", "--json", env=SYNC)
+    check("an import that cannot reach Safari is not reported as done", rc == 1 and body["ok"] is False and body["imported"] is False
+          and body["error"]["code"] == "apply_failed" and stored()["speed"] == 2, f"exit {rc} {body}")
+    rc, _, out, err = run("config", "import", saved, "--yes", env=SYNC)
+    check("and in plain text the reason is on stderr", rc == 1 and "已导入" not in out and "没有写进 Safari" in err, f"exit {rc} {out!r} {err!r}")
+
+    # The update preferences are the app's own: saved the same before Safari has a store, and while a value waits for one
+    # that cannot be written.
+    fresh = {**SYNC, "APP_LIFECYCLE_SUPPORT_DIR": os.path.join(work, "fresh"), "TEMPO_STORE": os.path.join(work, "missing.db")}
+    rc, body, _, _ = run("update", "options", "--auto-check", "off", "--yes", "--json", env=fresh)
+    check("update options are saved before Safari has made its store", rc == 0 and body["ok"] is True and "error" not in body
+          and not os.path.exists(fresh["TEMPO_STORE"]), f"exit {rc} {body}")
+    rc, _, out, err = run("update", "options", "--auto-check", "on", "--yes", env=fresh)
+    check("and in plain text", rc == 0 and "更新选项已保存" in out and "Safari" not in err, f"exit {rc} {out!r} {err!r}")
+    rc, body, _, _ = run("update", "options", "--auto-check", "off", "--yes", "--json", env=SYNC)
+    check("nor does a value still waiting for Safari fail them", rc == 0 and body["ok"] is True, f"exit {rc} {body}")
+finally:
+    subprocess.run(["defaults", "delete", suite], capture_output=True)
 
 print("all cli checks passed" if not failed else f"{failed} cli check(s) failed")
 sys.exit(1 if failed else 0)

@@ -10,12 +10,13 @@
     active: { id: 7 },     // the active tab of the window used last; null = no window
     tabs: [{ id: 7 }, { id: 8 }],
     onConnect: [],
+    onMessage: [],
   });
 
   globalThis.browser = {
     runtime: {
       id: 'tempo-bg-test',
-      onMessage: { addListener() {} },
+      onMessage: { addListener: (f) => B.onMessage.push(f) },
       onConnect: { addListener: (f) => B.onConnect.push(f) },
       sendNativeMessage: (app, message) => new Promise((resolve, reject) => B.native.push({ app, message, resolve, reject })),
     },
@@ -28,6 +29,13 @@
       onRemoved: { addListener() {} },
     },
     action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+  };
+
+  // A content script's runtime.sendMessage from one frame of a tab; returns what sendResponse was given.
+  B.say = (message, tabId, frameId) => {
+    let reply;
+    for (const f of B.onMessage) f(message, { tab: { id: tabId }, frameId }, (r) => { reply = r; });
+    return reply;
   };
 
   // A content script opening a port; close() is that frame going away.

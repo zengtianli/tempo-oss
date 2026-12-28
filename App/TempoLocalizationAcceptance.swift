@@ -9,7 +9,10 @@ enum TempoLocalizationAcceptance {
               ProcessInfo.processInfo.environment["TEMPO_STORE"] != nil,
               ProcessInfo.processInfo.environment["TEMPO_BASICS_SUITE"]?.hasPrefix("test.") == true else { exit(2) }
         let app = NSApplication.shared
-        app.setActivationPolicy(.prohibited)
+        guard app.setActivationPolicy(.prohibited) else { exit(1) }
+        // Finish AppKit startup before constructing any test window. Otherwise its delayed
+        // launch callbacks can run during a later frame's render loop.
+        app.finishLaunching()
         app.appearance = NSAppearance(named: .aqua)
         app.applicationIconImage = NSImage(contentsOf: Bundle.main.url(forResource: "AppIcon", withExtension: "icns")!)
         let out = URL(fileURLWithPath: path)
@@ -106,7 +109,9 @@ enum TempoLocalizationAcceptance {
         return values + view.subviews.flatMap(strings)
     }
     private static func snapshot(_ view: NSView, window: NSWindow, to url: URL) throws {
-        precondition(!window.isVisible && !window.isKeyWindow && NSApp.activationPolicy() == .prohibited)
+        guard !window.isVisible, !window.isKeyWindow, NSApp.activationPolicy() == .prohibited else {
+            throw AppUpdateError("Offscreen snapshot \(url.lastPathComponent) refused: visible=\(window.isVisible), key=\(window.isKeyWindow), activation=\(NSApp.activationPolicy().rawValue)")
+        }
         view.layoutSubtreeIfNeeded(); view.displayIfNeeded()
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         bitmap.size = view.bounds.size
