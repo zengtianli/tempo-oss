@@ -23,7 +23,7 @@ Open the DMG and drag Tempo to Applications. macOS 14 or later, Apple Silicon or
 - Shortcuts work only when the page has media and you are not typing.
 - A command line sets the speed and the rules for each site.
 
-[Website](https://app-mac-tempo.tianli.cyou/) (Chinese) · [Releases](https://github.com/zengtianli/tempo-oss/releases) · [Report an issue](https://github.com/zengtianli/tempo-oss/issues)
+[Website](https://app-mac-tempo.tianli.cyou/en/) · [Releases](https://github.com/zengtianli/tempo-oss/releases) · [Report an issue](https://github.com/zengtianli/tempo-oss/issues)
 
 Made by [Tianli Zeng](https://tianli.cyou/en)
 
